@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>local.handy-stream</string>
+  <key>ProgramArguments</key><array><string>@APP@/Contents/MacOS/HandyStream</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <!-- a default (background) agent loses ~75 % of the microphone audio to throttling -->
+  <key>ProcessType</key><string>Interactive</string>
+  <key>StandardErrorPath</key><string>/Users/YOUR_USER/Library/Logs/handy-stream.err</string>
+</dict></plist>

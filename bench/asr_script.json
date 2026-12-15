@@ -1,0 +1,14 @@
+[
+  {"text": "Запусти Claude Code в режиме плана и через MCP подключи MATLAB сервер.", "keys": ["claude", "mcp", "matlab", "план"]},
+  {"text": "В Handy стоит Whisper Large v3 Turbo, а чистку делает Ollama с моделью Qwen.", "keys": ["handy", "whisper", "turbo", "ollama", "qwen"]},
+  {"text": "Модель выдала accuracy ноль семьдесят восемь на тесте, learning rate ноль ноль ноль один, batch сто двадцать восемь.", "keys": ["accuracy|аккураси", "learning|лернинг", "batch|батч", "128|сто двадцать восемь"]},
+  {"text": "Поменяй useEffect так, чтобы он зависел только от userId и не дёргал fetch на каждый рендер.", "keys": ["useeffect|use effect", "userid|user id", "fetch", "рендер"]},
+  {"text": "Вылезла ошибка ModuleNotFoundError: no module named sklearn, хотя я ставил через pip install.", "keys": ["modulenotfound|module not found", "sklearn", "pip"]},
+  {"text": "Моя активация LUNKA — это ReLU от икс плюс ноль пять икс на экспоненту от минус икс в квадрате.", "keys": ["lunka|лунка", "relu|релу", "экспонент"]},
+  {"text": "Напиши лабу на Java одним классом Main, без лямбд и стримов, проект назови tp_lb05_name.", "keys": ["java|джав", "main|мейн", "лямбд", "стрим", "нейм|name"]},
+  {"text": "В Minecraft на Three.js при установке блока в воду FPS падает до двадцати, глянь mesh builder в воркере.", "keys": ["minecraft|майнкрафт", "three|три джей", "fps|фпс", "воркер|worker"]},
+  {"text": "Запусти reach analyze по запросу беспроводные наушники на ozon.by и wildberries.by и проверь накрутку отзывов.", "keys": ["reach|рич", "наушник", "ozon|озон", "wildberries|вайлдберриз|валдберриз", "накрутк"]},
+  {"text": "У меня подозрение на утечку данных: winrate считается включая сам матч, а Elo одно даёт ноль пятьдесят один.", "keys": ["утечк", "winrate|винрейт", "elo|эло", "0,51|0.51|пятьдесят один"]},
+  {"text": "Удали папку node_modules, переустанови зависимости через npm install и запусти npm run dev.", "keys": ["node_modules|node modules|ноуд модулс", "npm install", "npm run dev"]},
+  {"text": "Сделай кнопку синей, нет, стоп, не синей, а зелёной, и добавь отступ шестнадцать пикселей.", "keys": ["зелён|зелен", "отступ", "16|шестнадцать"]}
+]

@@ -1,0 +1,818 @@
+{
+ "gigaam-v4-e2e-rnnt": {
+  "r004.wav": {
+   "audio": 20.73,
+   "ms": 155,
+   "wall": 0.31,
+   "err": null
+  },
+  "r005.wav": {
+   "audio": 14.64,
+   "ms": 163,
+   "wall": 0.31,
+   "err": null
+  },
+  "r006.wav": {
+   "audio": 31.53,
+   "ms": 289,
+   "wall": 0.44,
+   "err": null
+  },
+  "r007.wav": {
+   "audio": 21.3,
+   "ms": 281,
+   "wall": 0.44,
+   "err": null
+  },
+  "r008.wav": {
+   "audio": 33.3,
+   "ms": 332,
+   "wall": 0.48,
+   "err": null
+  },
+  "r009.wav": {
+   "audio": 67.92,
+   "ms": 638,
+   "wall": 0.79,
+   "err": null
+  },
+  "r010.wav": {
+   "audio": 79.65,
+   "ms": 734,
+   "wall": 0.9,
+   "err": null
+  },
+  "r011.wav": {
+   "audio": 47.64,
+   "ms": 484,
+   "wall": 0.65,
+   "err": null
+  },
+  "r012.wav": {
+   "audio": 39.81,
+   "ms": 263,
+   "wall": 0.42,
+   "err": null
+  },
+  "r013.wav": {
+   "audio": 51.12,
+   "ms": 356,
+   "wall": 0.52,
+   "err": null
+  },
+  "r014.wav": {
+   "audio": 384.0,
+   "ms": 2800,
+   "wall": 2.99,
+   "err": null
+  },
+  "r015.wav": {
+   "audio": 27.09,
+   "ms": 312,
+   "wall": 0.47,
+   "err": null
+  },
+  "r016.wav": {
+   "audio": 7.2,
+   "ms": 125,
+   "wall": 0.29,
+   "err": null
+  },
+  "r017.wav": {
+   "audio": 10.53,
+   "ms": 175,
+   "wall": 0.33,
+   "err": null
+  },
+  "r018.wav": {
+   "audio": 27.18,
+   "ms": 207,
+   "wall": 0.37,
+   "err": null
+  },
+  "r019.wav": {
+   "audio": 16.83,
+   "ms": 178,
+   "wall": 0.35,
+   "err": null
+  },
+  "r020.wav": {
+   "audio": 42.18,
+   "ms": 468,
+   "wall": 0.63,
+   "err": null
+  },
+  "r021.wav": {
+   "audio": 25.5,
+   "ms": 253,
+   "wall": 0.41,
+   "err": null
+  },
+  "r022.wav": {
+   "audio": 29.64,
+   "ms": 276,
+   "wall": 0.43,
+   "err": null
+  },
+  "r023.wav": {
+   "audio": 28.17,
+   "ms": 203,
+   "wall": 0.36,
+   "err": null
+  },
+  "r024.wav": {
+   "audio": 19.5,
+   "ms": 192,
+   "wall": 0.35,
+   "err": null
+  },
+  "r025.wav": {
+   "audio": 33.66,
+   "ms": 299,
+   "wall": 0.46,
+   "err": null
+  },
+  "r026.wav": {
+   "audio": 20.67,
+   "ms": 135,
+   "wall": 0.3,
+   "err": null
+  },
+  "r027.wav": {
+   "audio": 40.5,
+   "ms": 338,
+   "wall": 0.51,
+   "err": null
+  },
+  "r028.wav": {
+   "audio": 27.63,
+   "ms": 315,
+   "wall": 0.47,
+   "err": null
+  },
+  "r029.wav": {
+   "audio": 119.73,
+   "ms": 834,
+   "wall": 1.0,
+   "err": null
+  },
+  "r030.wav": {
+   "audio": 23.01,
+   "ms": 210,
+   "wall": 0.37,
+   "err": null
+  },
+  "r032.wav": {
+   "audio": 114.27,
+   "ms": 877,
+   "wall": 1.04,
+   "err": null
+  },
+  "r033.wav": {
+   "audio": 33.57,
+   "ms": 311,
+   "wall": 0.47,
+   "err": null
+  },
+  "r034.wav": {
+   "audio": 30.96,
+   "ms": 289,
+   "wall": 0.45,
+   "err": null
+  },
+  "r035.wav": {
+   "audio": 24.81,
+   "ms": 218,
+   "wall": 0.38,
+   "err": null
+  },
+  "r042.wav": {
+   "audio": 51.09,
+   "ms": 436,
+   "wall": 0.6,
+   "err": null
+  },
+  "r043.wav": {
+   "audio": 71.76,
+   "ms": 562,
+   "wall": 0.72,
+   "err": null
+  },
+  "r044.wav": {
+   "audio": 23.46,
+   "ms": 212,
+   "wall": 0.38,
+   "err": null
+  },
+  "r045.wav": {
+   "audio": 46.98,
+   "ms": 439,
+   "wall": 0.6,
+   "err": null
+  },
+  "r046.wav": {
+   "audio": 261.33,
+   "ms": 1996,
+   "wall": 2.18,
+   "err": null
+  },
+  "r047.wav": {
+   "audio": 28.47,
+   "ms": 271,
+   "wall": 0.43,
+   "err": null
+  },
+  "r048.wav": {
+   "audio": 116.25,
+   "ms": 964,
+   "wall": 1.13,
+   "err": null
+  },
+  "r049.wav": {
+   "audio": 336.6,
+   "ms": 2476,
+   "wall": 2.65,
+   "err": null
+  },
+  "r050.wav": {
+   "audio": 34.5,
+   "ms": 345,
+   "wall": 0.51,
+   "err": null
+  },
+  "r051.wav": {
+   "audio": 30.0,
+   "ms": 287,
+   "wall": 0.44,
+   "err": null
+  },
+  "r055.wav": {
+   "audio": 62.25,
+   "ms": 519,
+   "wall": 0.68,
+   "err": null
+  },
+  "r056.wav": {
+   "audio": 22.38,
+   "ms": 202,
+   "wall": 0.36,
+   "err": null
+  },
+  "r057.wav": {
+   "audio": 345.06,
+   "ms": 2443,
+   "wall": 2.64,
+   "err": null
+  },
+  "r058.wav": {
+   "audio": 137.43,
+   "ms": 1103,
+   "wall": 1.27,
+   "err": null
+  }
+ },
+ "gigaam-e2e-ctc": {
+  "r004.wav": {
+   "audio": 20.73,
+   "ms": 341,
+   "wall": 0.5,
+   "err": null
+  },
+  "r005.wav": {
+   "audio": 14.64,
+   "ms": 122,
+   "wall": 0.28,
+   "err": null
+  },
+  "r006.wav": {
+   "audio": 31.53,
+   "ms": 291,
+   "wall": 0.45,
+   "err": null
+  },
+  "r007.wav": {
+   "audio": 21.3,
+   "ms": 181,
+   "wall": 0.34,
+   "err": null
+  },
+  "r008.wav": {
+   "audio": 33.3,
+   "ms": 312,
+   "wall": 0.48,
+   "err": null
+  },
+  "r009.wav": {
+   "audio": 67.92,
+   "ms": 654,
+   "wall": 0.82,
+   "err": null
+  },
+  "r010.wav": {
+   "audio": 79.65,
+   "ms": 759,
+   "wall": 0.92,
+   "err": null
+  },
+  "r011.wav": {
+   "audio": 47.64,
+   "ms": 450,
+   "wall": 0.61,
+   "err": null
+  },
+  "r012.wav": {
+   "audio": 39.81,
+   "ms": 377,
+   "wall": 0.53,
+   "err": null
+  },
+  "r013.wav": {
+   "audio": 51.12,
+   "ms": 487,
+   "wall": 0.64,
+   "err": null
+  },
+  "r014.wav": {
+   "audio": 384.0,
+   "ms": 3711,
+   "wall": 3.89,
+   "err": null
+  },
+  "r015.wav": {
+   "audio": 27.09,
+   "ms": 266,
+   "wall": 0.42,
+   "err": null
+  },
+  "r016.wav": {
+   "audio": 7.2,
+   "ms": 62,
+   "wall": 0.22,
+   "err": null
+  },
+  "r017.wav": {
+   "audio": 10.53,
+   "ms": 94,
+   "wall": 0.25,
+   "err": null
+  },
+  "r018.wav": {
+   "audio": 27.18,
+   "ms": 260,
+   "wall": 0.42,
+   "err": null
+  },
+  "r019.wav": {
+   "audio": 16.83,
+   "ms": 145,
+   "wall": 0.31,
+   "err": null
+  },
+  "r020.wav": {
+   "audio": 42.18,
+   "ms": 465,
+   "wall": 0.63,
+   "err": null
+  },
+  "r021.wav": {
+   "audio": 25.5,
+   "ms": 255,
+   "wall": 0.44,
+   "err": null
+  },
+  "r022.wav": {
+   "audio": 29.64,
+   "ms": 291,
+   "wall": 0.45,
+   "err": null
+  },
+  "r023.wav": {
+   "audio": 28.17,
+   "ms": 274,
+   "wall": 0.43,
+   "err": null
+  },
+  "r024.wav": {
+   "audio": 19.5,
+   "ms": 171,
+   "wall": 0.33,
+   "err": null
+  },
+  "r025.wav": {
+   "audio": 33.66,
+   "ms": 315,
+   "wall": 0.48,
+   "err": null
+  },
+  "r026.wav": {
+   "audio": 20.67,
+   "ms": 183,
+   "wall": 0.34,
+   "err": null
+  },
+  "r027.wav": {
+   "audio": 40.5,
+   "ms": 380,
+   "wall": 0.54,
+   "err": null
+  },
+  "r028.wav": {
+   "audio": 27.63,
+   "ms": 270,
+   "wall": 0.43,
+   "err": null
+  },
+  "r029.wav": {
+   "audio": 119.73,
+   "ms": 1196,
+   "wall": 1.38,
+   "err": null
+  },
+  "r030.wav": {
+   "audio": 23.01,
+   "ms": 197,
+   "wall": 0.36,
+   "err": null
+  },
+  "r032.wav": {
+   "audio": 114.27,
+   "ms": 1202,
+   "wall": 1.36,
+   "err": null
+  },
+  "r033.wav": {
+   "audio": 33.57,
+   "ms": 315,
+   "wall": 0.48,
+   "err": null
+  },
+  "r034.wav": {
+   "audio": 30.96,
+   "ms": 292,
+   "wall": 0.46,
+   "err": null
+  },
+  "r035.wav": {
+   "audio": 24.81,
+   "ms": 214,
+   "wall": 0.38,
+   "err": null
+  },
+  "r042.wav": {
+   "audio": 51.09,
+   "ms": 494,
+   "wall": 0.66,
+   "err": null
+  },
+  "r043.wav": {
+   "audio": 71.76,
+   "ms": 700,
+   "wall": 0.86,
+   "err": null
+  },
+  "r044.wav": {
+   "audio": 23.46,
+   "ms": 197,
+   "wall": 0.36,
+   "err": null
+  },
+  "r045.wav": {
+   "audio": 46.98,
+   "ms": 465,
+   "wall": 0.62,
+   "err": null
+  },
+  "r046.wav": {
+   "audio": 261.33,
+   "ms": 2519,
+   "wall": 2.69,
+   "err": null
+  },
+  "r047.wav": {
+   "audio": 28.47,
+   "ms": 270,
+   "wall": 0.44,
+   "err": null
+  },
+  "r048.wav": {
+   "audio": 116.25,
+   "ms": 1137,
+   "wall": 1.3,
+   "err": null
+  },
+  "r049.wav": {
+   "audio": 336.6,
+   "ms": 3459,
+   "wall": 3.65,
+   "err": null
+  },
+  "r050.wav": {
+   "audio": 34.5,
+   "ms": 327,
+   "wall": 0.49,
+   "err": null
+  },
+  "r051.wav": {
+   "audio": 30.0,
+   "ms": 285,
+   "wall": 0.44,
+   "err": null
+  },
+  "r055.wav": {
+   "audio": 62.25,
+   "ms": 571,
+   "wall": 0.73,
+   "err": null
+  },
+  "r056.wav": {
+   "audio": 22.38,
+   "ms": 192,
+   "wall": 0.35,
+   "err": null
+  },
+  "r057.wav": {
+   "audio": 345.06,
+   "ms": 3330,
+   "wall": 3.52,
+   "err": null
+  },
+  "r058.wav": {
+   "audio": 137.43,
+   "ms": 1341,
+   "wall": 1.51,
+   "err": null
+  }
+ },
+ "gigaam-multilingual-v2": {
+  "r004.wav": {
+   "audio": 20.73,
+   "ms": 716,
+   "wall": 1.03,
+   "err": null
+  },
+  "r005.wav": {
+   "audio": 14.64,
+   "ms": 357,
+   "wall": 0.51,
+   "err": null
+  },
+  "r006.wav": {
+   "audio": 31.53,
+   "ms": 753,
+   "wall": 0.9,
+   "err": null
+  },
+  "r007.wav": {
+   "audio": 21.3,
+   "ms": 524,
+   "wall": 0.68,
+   "err": null
+  },
+  "r008.wav": {
+   "audio": 33.3,
+   "ms": 812,
+   "wall": 0.96,
+   "err": null
+  },
+  "r009.wav": {
+   "audio": 67.92,
+   "ms": 1671,
+   "wall": 1.83,
+   "err": null
+  },
+  "r010.wav": {
+   "audio": 79.65,
+   "ms": 1870,
+   "wall": 2.03,
+   "err": null
+  },
+  "r011.wav": {
+   "audio": 47.64,
+   "ms": 1147,
+   "wall": 1.29,
+   "err": null
+  },
+  "r012.wav": {
+   "audio": 39.81,
+   "ms": 834,
+   "wall": 0.98,
+   "err": null
+  },
+  "r013.wav": {
+   "audio": 51.12,
+   "ms": 1111,
+   "wall": 1.26,
+   "err": null
+  },
+  "r014.wav": {
+   "audio": 384.0,
+   "ms": 8457,
+   "wall": 8.63,
+   "err": null
+  },
+  "r015.wav": {
+   "audio": 27.09,
+   "ms": 702,
+   "wall": 0.85,
+   "err": null
+  },
+  "r016.wav": {
+   "audio": 7.2,
+   "ms": 213,
+   "wall": 0.36,
+   "err": null
+  },
+  "r017.wav": {
+   "audio": 10.53,
+   "ms": 288,
+   "wall": 0.44,
+   "err": null
+  },
+  "r018.wav": {
+   "audio": 27.18,
+   "ms": 626,
+   "wall": 0.77,
+   "err": null
+  },
+  "r019.wav": {
+   "audio": 16.83,
+   "ms": 397,
+   "wall": 0.54,
+   "err": null
+  },
+  "r020.wav": {
+   "audio": 42.18,
+   "ms": 1067,
+   "wall": 1.22,
+   "err": null
+  },
+  "r021.wav": {
+   "audio": 25.5,
+   "ms": 619,
+   "wall": 0.77,
+   "err": null
+  },
+  "r022.wav": {
+   "audio": 29.64,
+   "ms": 709,
+   "wall": 0.86,
+   "err": null
+  },
+  "r023.wav": {
+   "audio": 28.17,
+   "ms": 633,
+   "wall": 0.78,
+   "err": null
+  },
+  "r024.wav": {
+   "audio": 19.5,
+   "ms": 445,
+   "wall": 0.59,
+   "err": null
+  },
+  "r025.wav": {
+   "audio": 33.66,
+   "ms": 776,
+   "wall": 0.92,
+   "err": null
+  },
+  "r026.wav": {
+   "audio": 20.67,
+   "ms": 424,
+   "wall": 0.57,
+   "err": null
+  },
+  "r027.wav": {
+   "audio": 40.5,
+   "ms": 934,
+   "wall": 1.08,
+   "err": null
+  },
+  "r028.wav": {
+   "audio": 27.63,
+   "ms": 704,
+   "wall": 0.85,
+   "err": null
+  },
+  "r029.wav": {
+   "audio": 119.73,
+   "ms": 2625,
+   "wall": 2.78,
+   "err": null
+  },
+  "r030.wav": {
+   "audio": 23.01,
+   "ms": 500,
+   "wall": 0.65,
+   "err": null
+  },
+  "r032.wav": {
+   "audio": 114.27,
+   "ms": 2552,
+   "wall": 2.71,
+   "err": null
+  },
+  "r033.wav": {
+   "audio": 33.57,
+   "ms": 776,
+   "wall": 0.92,
+   "err": null
+  },
+  "r034.wav": {
+   "audio": 30.96,
+   "ms": 717,
+   "wall": 0.87,
+   "err": null
+  },
+  "r035.wav": {
+   "audio": 24.81,
+   "ms": 535,
+   "wall": 0.68,
+   "err": null
+  },
+  "r042.wav": {
+   "audio": 51.09,
+   "ms": 1171,
+   "wall": 1.32,
+   "err": null
+  },
+  "r043.wav": {
+   "audio": 71.76,
+   "ms": 1622,
+   "wall": 1.78,
+   "err": null
+  },
+  "r044.wav": {
+   "audio": 23.46,
+   "ms": 510,
+   "wall": 0.66,
+   "err": null
+  },
+  "r045.wav": {
+   "audio": 46.98,
+   "ms": 1104,
+   "wall": 1.25,
+   "err": null
+  },
+  "r046.wav": {
+   "audio": 261.33,
+   "ms": 5814,
+   "wall": 5.98,
+   "err": null
+  },
+  "r047.wav": {
+   "audio": 28.47,
+   "ms": 683,
+   "wall": 0.83,
+   "err": null
+  },
+  "r048.wav": {
+   "audio": 116.25,
+   "ms": 2663,
+   "wall": 2.82,
+   "err": null
+  },
+  "r049.wav": {
+   "audio": 336.6,
+   "ms": 7465,
+   "wall": 7.64,
+   "err": null
+  },
+  "r050.wav": {
+   "audio": 34.5,
+   "ms": 814,
+   "wall": 0.96,
+   "err": null
+  },
+  "r051.wav": {
+   "audio": 30.0,
+   "ms": 721,
+   "wall": 0.87,
+   "err": null
+  },
+  "r055.wav": {
+   "audio": 62.25,
+   "ms": 1382,
+   "wall": 1.53,
+   "err": null
+  },
+  "r056.wav": {
+   "audio": 22.38,
+   "ms": 495,
+   "wall": 0.64,
+   "err": null
+  },
+  "r057.wav": {
+   "audio": 345.06,
+   "ms": 7575,
+   "wall": 7.75,
+   "err": null
+  },
+  "r058.wav": {
+   "audio": 137.43,
+   "ms": 3099,
+   "wall": 3.25,
+   "err": null
+  }
+ }
+}

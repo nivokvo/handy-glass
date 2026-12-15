@@ -1,0 +1,1497 @@
+#!/usr/bin/env python3
+"""Handy external paste script.
+
+Handy transcribes locally with Whisper and calls this script with the text.
+The script takes the WAV Handy just saved, sends it to Gemini with personal
+context and pastes the result. On any failure it pastes Handy's own text.
+
+Option+Space        -> faithful transcription (mode "faithful")
+Option+Shift+Space  -> brain dump rewritten as a prompt (mode "prompt")
+Option+Space text is then cleaned by an LLM like Wispr Flow (fillers, false starts, punctuation, lists).
+"""
+import base64
+import difflib
+import hashlib
+import tempfile
+import threading
+import concurrent.futures
+import os
+import json
+import queue
+import re
+import sqlite3
+import ssl
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+HOME = Path.home()
+HANDY = HOME / "Library/Application Support/com.pais.handy"
+CONF = HOME / ".config/handy-bench"
+LOG = HOME / "Library/Logs/handy-gemini.log"
+STATE = CONF / "state.json"
+# curl ignores the macOS system proxy, so pass it explicitly (xray -> Frankfurt VPS).
+PROXY = urllib.request.getproxies().get("https") or "http://127.0.0.1:12334"
+NET = "http://127.0.0.1:12399"  # handy-net: warm connections, saves the ~2 s TLS stall of a new tunnel connection
+
+
+def net(host, method, path, headers, body, timeout):
+    """HTTPS request via handy-net's warm connections; without it, a fresh connection through the proxy.
+    Returns (status, body bytes)."""
+    env = base64.b64encode(json.dumps({"host": host, "method": method, "path": path, "headers": headers,
+                                       "timeout": timeout}).encode()).decode()
+    try:
+        req = urllib.request.Request(NET, data=body or b"", headers={"X-Envelope": env}, method="POST")
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=timeout + 5) as r:
+            return int(r.headers["X-Status"]), r.read()
+    except urllib.error.HTTPError as e:
+        if e.code != 502:
+            raise
+        raise RuntimeError(e.read().decode(errors="replace")[:200])
+    except (urllib.error.URLError, ConnectionError) as e:
+        if isinstance(getattr(e, "reason", None), TimeoutError):
+            raise
+        import http.client
+        log(f"handy-net down ({e}), direct connection")
+        p = urllib.parse.urlparse(PROXY)
+        c = http.client.HTTPSConnection(p.hostname, p.port, timeout=timeout, context=ssl_ctx())
+        c.set_tunnel(host, 443)
+        c.request(method, path, body=body, headers=headers)
+        r = c.getresponse()
+        return r.status, r.read()
+
+
+def ssl_ctx():
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except ImportError:
+        return ssl.create_default_context()
+
+
+def multipart(fields, files):
+    boundary = "----handy" + os.urandom(8).hex()
+    out = b""
+    for k, v in fields:
+        out += f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
+    for k, path in files:
+        out += (f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"; filename="{Path(path).name}"\r\n'
+                f'Content-Type: application/octet-stream\r\n\r\n').encode() + Path(path).read_bytes() + b"\r\n"
+    return out + f"--{boundary}--\r\n".encode(), f"multipart/form-data; boundary={boundary}"
+
+DEFAULTS = {
+    "faithful_chain": ["elevenlabs:scribe_v2", "gemini:gemini-3.1-flash-lite", "gemini:gemini-3.5-flash-lite",
+                       "mistral:voxtral-mini-latest"],
+    "prompt_models": ["gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash",
+                      "gemini-3.1-flash-lite"],
+    "clean": True,
+    "clean_chain": ["groq:qwen/qwen3.8-27b", "deepseek:deepseek-ai/DeepSeek-V4.1-Flash-1017",
+                    "gemini:gemini-3.1-flash-lite", "gemini:gemini-3.5-flash-lite"],
+    "clean_prompt": "clean.txt",
+    "clean_screen": True,
+    "clean_min_words": 6,
+    "clean_chunk_words": 350,
+    "clean_skip_words": 25,   # a short phrase without fillers goes nowhere near the model
+    "clean_hedge_sec": 0.6,   # Groq qwen answers in ~0.5 s: DeepSeek joins early instead of waiting 1.5 s
+    "clean_timeout": 25,
+    "prompt_append_original": True,
+    "prompt_min_words": 25,
+    "faithful_timeout": 30,
+    "hedge_after_sec": 4,
+    "race_first": 2,        # ElevenLabs and Gemini Flash-Lite start at once: the network and both APIs stall at random
+    "el_grace_sec": 1.0,    # how long a finished Gemini text waits for ElevenLabs
+    "extra_chain": ["deepgram:nova-3"],  # second opinion for the cleanup's merge ($200 trial credit, ~1 year of use)
+    "extra_grace_sec": 0.4, # how long the chosen text waits for the extra transcripts
+    "prompt_timeout": 60,
+    "max_age_sec": 120,
+    "stream_languages": ["ru", "multi"],  # Deepgram live sockets: the first gives the text, the rest go to the merge
+    "stream_voxtral": "voxtral-mini-transcribe-realtime-2602",  # one more live opinion for the merge ("" = off)
+    "stream_batch": "mistral:voxtral-mini-latest",
+    # Handy's GigaAM v4 on each finished phrase's audio while Gleb keeps talking (~0.25 s a phrase on Metal, x120
+    # real time + 0.16 s start): the merge gets the best local Russian ear next to Deepgram ("" = off)
+    "stream_local": "handy-computer/gigaam-v4-e2e-rnnt-gguf/gigaam-v4-e2e-rnnt-Q8_0.gguf",  # file ASR of each finished chunk during speech ("" = off)
+    "stream_chunk_words": 25,  # finished phrases this long are cleaned while Gleb keeps talking (8: more errors)
+    "stream_speculate": True,  # clean the phrase in progress too (~1 cleanup request a second while talking)
+    "stream_speculate_batch": False,  # and the file ASR of its audio every ~2 s (no gain on quick, 06.12)
+    "stream_final_sec": 1.5,  # how long finish() waits for Deepgram's last phrase before the old path takes over
+    "stream_wait_sec": 0.85,  # after the stop, cleaned pieces not back by then are pasted raw (polished)
+    "stream_paste": False,  # False: handy-gemini pastes after Handy's GigaAM (+~0.2 s) and puts back what the stream missed
+    "stream_paste_after_sec": 120,  # longer dictations: handy-stream pastes at once (GigaAM would take 2+ s)
+}
+
+
+def log(msg):
+    with LOG.open("a") as f:
+        f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
+
+
+def load_config():
+    cfg = dict(DEFAULTS)
+    path = CONF / "handy-gemini.json"
+    if path.exists():
+        cfg.update(json.loads(path.read_text()))
+    keys = {}
+    for line in (CONF / "keys.env").read_text().splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            keys[k.strip()] = v.strip()
+    cfg["key"] = keys.get("GEMINI_API_KEY", "")
+    cfg["keys"] = keys
+    return cfg
+
+
+def vocab():
+    path = CONF / "vocab.txt"
+    return [w.strip() for w in path.read_text().splitlines() if w.strip()] if path.exists() else []
+
+
+def read_state():
+    try:
+        return json.loads(STATE.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def provider_paused(spec):
+    return read_state().get("paused_until", {}).get(spec.split(":")[0], 0) > time.time()
+
+
+def pause_provider(spec, hours):
+    state = read_state()
+    state.setdefault("paused_until", {})[spec.split(":")[0]] = time.time() + hours * 3600
+    STATE.write_text(json.dumps(state))
+    log(f"{spec} paused for {hours} h")
+
+
+# --- пул ключей ElevenLabs: Связка ключей (сервис elevenlabs, аккаунты key-1, key-2…),
+# keys.env остаётся запасным вариантом на один ключ. На исчерпанном лимите берём следующий.
+EL_SERVICE = "elevenlabs"
+_EL_KEYS = None
+
+
+class KeyDead(Exception):
+    """Ключ не годится: кончились кредиты или он отозван."""
+
+
+def el_keys():
+    global _EL_KEYS
+    if _EL_KEYS is not None:
+        return _EL_KEYS
+    keys = []
+    for n in range(1, 21):
+        name = f"key-{n}"
+        r = subprocess.run(["security", "find-generic-password", "-a", name, "-s", EL_SERVICE, "-w"],
+                           capture_output=True, text=True)
+        if r.returncode == 0 and r.stdout.strip():
+            keys.append((name, r.stdout.strip()))
+    if not keys:  # запасной вариант: один ключ из keys.env
+        env_key = load_config()["keys"].get("ELEVENLABS_API_KEY", "")
+        if env_key:
+            keys.append(("env", env_key))
+    _EL_KEYS = keys
+    return keys
+
+
+def key_fp(key):
+    import hashlib
+    return hashlib.sha256(key.encode()).hexdigest()[:12]
+
+
+def key_dead_until(key):
+    return read_state().get("key_paused_until", {}).get(key_fp(key), 0)
+
+
+def key_paused(key):
+    return key_dead_until(key) > time.time()
+
+
+def pause_key(key, hours, why):
+    state = read_state()
+    state.setdefault("key_paused_until", {})[key_fp(key)] = time.time() + hours * 3600
+    STATE.write_text(json.dumps(state))
+    log(f"elevenlabs {key[:7]}… пауза {hours:.1f} ч: {why}")
+
+
+def el_reset_hours(key, timeout=4):
+    """Сколько часов до месячного сброса кредитов у ключа; не смогли узнать — считаем полсуток."""
+    p = subprocess.run(["curl", "-sS", "-x", PROXY, "-m", str(timeout), "-H", f"xi-api-key: {key}",
+                        "https://api.elevenlabs.io/v1/user/subscription"], capture_output=True, text=True)
+    try:
+        reset = json.loads(p.stdout).get("next_character_count_reset_unix")
+    except Exception:
+        return 12
+    return max(0.2, (reset - time.time()) / 3600) if reset else 12
+
+
+FFMPEG = "/opt/homebrew/bin/ffmpeg"
+
+
+def flac(wav):
+    """WAV -> FLAC beside it in /tmp: lossless, half the bytes, ~0.1 s to encode. Falls back to the WAV."""
+    out = Path(tempfile.gettempdir()) / (Path(wav).stem + ".flac")
+    if out.exists():
+        return out
+    try:
+        subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-i", str(wav), "-c:a", "flac", str(out)],
+                       check=True, timeout=20)
+        return out
+    except Exception as e:
+        log(f"flac failed, sending wav: {type(e).__name__}: {e}")
+        return wav
+
+
+def elevenlabs_one(model, wav, key, timeout):
+    fields = [("model_id", model), ("language_code", "ru"), ("tag_audio_events", "false")]
+    fields += [("keyterms", t) for t in vocab()]
+    body, ctype = multipart(fields, [("file", flac(wav))])
+    try:
+        _, raw = net("api.elevenlabs.io", "POST", "/v1/speech-to-text", {"xi-api-key": key, "Content-Type": ctype},
+                     body, timeout)
+        out, err = raw.decode(errors="replace"), ""
+    except Exception as e:
+        out, err = "", f"{type(e).__name__}: {e}"
+    if "geo-restriction" in out:
+        pause_provider("elevenlabs", 24)
+        raise RuntimeError("geo-restricted from this network")
+    d = json.loads(out or "{}")
+    if d.get("text"):
+        return d["text"]
+    msg = (out or err)[:300]
+    low = msg.lower()
+    if any(s in low for s in ("quota_exceeded", "insufficient", "invalid_api_key", "401", "unusual_activity")):
+        raise KeyDead(msg)
+    raise RuntimeError(msg)
+
+
+def elevenlabs(model, wav, keys, timeout):
+    """Пробует ключи по очереди. Возвращает (текст, имя ключа)."""
+    last = None
+    for name, key in keys:
+        if key_paused(key):
+            continue
+        try:
+            return elevenlabs_one(model, wav, key, timeout), name
+        except KeyDead as e:
+            pause_key(key, el_reset_hours(key), str(e))
+            last = e
+        except Exception as e:
+            last = e
+            log(f"elevenlabs {name}: {type(e).__name__}: {e}")
+    if last is not None and not all(key_paused(k) for _, k in keys):
+        raise last
+    pause_provider("elevenlabs", 1)
+    raise RuntimeError("все ключи ElevenLabs исчерпаны или отозваны")
+
+
+def elevenlabs_ready():
+    keys = el_keys()
+    return bool(keys) and any(not key_paused(k) for _, k in keys)
+
+
+def mistral(model, wav, key, timeout):
+    fields = [("model", model), ("language", "ru")]
+    fields += [("context_bias", w) for w in dict.fromkeys(w for t in vocab() for w in t.replace(",", " ").split())]
+    body, ctype = multipart(fields, [("file", flac(wav))])
+    _, raw = net("api.mistral.ai", "POST", "/v1/audio/transcriptions",
+                 {"Authorization": f"Bearer {key}", "Content-Type": ctype}, body, timeout)
+    d = json.loads(raw or b"{}")
+    if not d.get("text"):
+        raise RuntimeError(raw[:300].decode(errors="replace"))
+    return d["text"]
+
+
+KEYTERM_CHARS = 550  # Deepgram caps keyterms at ~500 tokens: with language=multi 600 characters already give HTTP 400
+KEYTERMS_FIRST = ["Handy", "nvkv", "subchat", "hillclimb", "tty7"]  # the author's own tools: vocab.txt lists them late
+
+
+def keyterms():
+    terms, size = [], 0
+    for t in dict.fromkeys(KEYTERMS_FIRST + vocab()):  # Deepgram caps keyterms at ~500 tokens in total
+        size += len(t) + 1
+        if size > KEYTERM_CHARS:
+            break
+        terms.append(t)
+    return "".join(f"&keyterm={urllib.parse.quote(t)}" for t in terms)
+
+
+def deepgram(model, wav, key, timeout):
+    q = f"model={model}&language=ru&smart_format=true&punctuate=true" + keyterms()
+    _, raw = net("api.deepgram.com", "POST", f"/v1/listen?{q}",
+                 {"Authorization": f"Token {key}", "Content-Type": "audio/flac"}, flac(wav).read_bytes(), timeout)
+    try:
+        return json.loads(raw)["results"]["channels"][0]["alternatives"][0]["transcript"]
+    except (KeyError, IndexError, ValueError):
+        raise RuntimeError(raw[:300].decode(errors="replace"))
+
+
+def run_provider(spec, cfg, prompt, wav):
+    provider, model = spec.split(":", 1)
+    if provider == "mistral":
+        return mistral(model, wav, cfg["keys"]["MISTRAL_API_KEY"], cfg["faithful_timeout"])
+    if provider == "deepgram":
+        return deepgram(model, wav, cfg["keys"]["DEEPGRAM_API_KEY"], cfg["faithful_timeout"])
+    if provider == "elevenlabs":
+        keys = el_keys()
+        if model.endswith(":alt"):
+            model, keys = model[:-4], keys[::-1]
+        return elevenlabs(model, wav, keys, cfg["faithful_timeout"])[0]
+    return gemini(model, prompt, wav, cfg["key"], cfg["faithful_timeout"])
+
+
+def latest_recording(max_age):
+    con = sqlite3.connect(f"file:{HANDY / 'history.db'}?mode=ro", uri=True)
+    row = con.execute(
+        "select file_name, timestamp, post_process_requested from transcription_history order by id desc limit 1"
+    ).fetchone()
+    con.close()
+    if not row or time.time() - row[1] > max_age:
+        return None, False
+    wav = HANDY / "recordings" / row[0]
+    return (wav if wav.exists() else None), bool(row[2])
+
+
+def gemini(model, prompt, wav, key, timeout):
+    parts = [{"text": prompt}]
+    if wav:
+        parts.append({"inline_data": {"mime_type": "audio/wav", "data": base64.b64encode(wav.read_bytes()).decode()}})
+    body = {
+        "contents": [{"parts": parts}],
+        "generationConfig": {"temperature": 0.0, "thinkingConfig": {"thinkingBudget": 0}},
+    }
+    path = f"/v1beta/models/{model}:generateContent?key={key}"
+    # Gemini answers "User location is not supported" from the home IP: handy-net goes through the proxy.
+    for _ in range(2):
+        status, raw = net("generativelanguage.googleapis.com", "POST", path, {"Content-Type": "application/json"},
+                          json.dumps(body).encode(), timeout)
+        if status == 200:
+            break
+        msg = raw.decode(errors="replace")[:200]
+        if status != 400 or "location" in msg or "thinkingConfig" not in body["generationConfig"]:
+            raise RuntimeError(f"HTTP {status}: {msg}")
+        body["generationConfig"].pop("thinkingConfig")  # older models reject the thinking budget
+    d = json.loads(raw)
+    out = d["candidates"][0]["content"]["parts"]
+    text = "".join(p.get("text", "") for p in out if not p.get("thought")).strip()
+    if not text:
+        raise ValueError("empty response")
+    return text
+
+
+HESITATION = re.compile(r"(?<![\w-])(?:[эЭмМаАоО](?:-[эмаоЭМАО])+|[эЭ]{1,3})(?![\w-])[,.]?\s*")
+
+
+def load_replacements():
+    path = CONF / "replacements.txt"
+    rules = []
+    if path.exists():
+        for line in path.read_text().splitlines():
+            if "=>" in line and not line.lstrip().startswith("#"):
+                pat, rep = line.split("=>", 1)
+                try:
+                    rules.append((re.compile(pat.strip(), re.IGNORECASE), rep.strip()))
+                except re.error as e:
+                    log(f"bad replacement rule {pat!r}: {e}")
+    return rules
+
+
+def polish(text):
+    text = strip_hesitations(text)
+    text = re.sub(r"(?<![\w-])([а-яёa-z])-\1-\s*", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"(?<![\w-])([а-яёa-z])-(?:\1-)*(?=\1)", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"([а-яёa-z])\1{2,}", r"\1", text, flags=re.IGNORECASE)
+    text = re.sub(r"\b([а-яёa-z]{2,})-(\1[а-яёa-z]*)\b", r"\2", text, flags=re.IGNORECASE)
+    for pat, rep in load_replacements():
+        text = pat.sub(rep, text)
+    text = re.sub(r"\s+([,.!?:;])", r"\1", text).strip()
+    if text and text[-1] not in ".!?…:;)»\"'`":
+        text += "."
+    return text
+
+
+def strip_hesitations(text):
+    text = HESITATION.sub("", text)
+    text = re.sub(r"\s*\b[\wё]+--\s*", " ", text)
+    text = re.sub(r"\s{2,}", " ", text)
+    text = re.sub(r"(^|[.!?]\s+)([а-яё])", lambda m: m.group(1) + m.group(2).upper(), text)
+    return text.strip()
+
+
+def transcribe(cfg, wav, context, handy_text):
+    """Race: ElevenLabs (best) and Gemini Flash-Lite (free) start together, the rest of the chain joins on a hedge;
+    the extra providers (Deepgram) run beside them. Returns (text, source, extras): extras are the other providers'
+    transcripts that were ready in time, for the cleanup to merge (Gemini + other transcripts + the local one
+    matched ElevenLabs' quality in a blind Sonnet test on 39 recordings, 2026-12-06)."""
+    prompt = (CONF / "faithful.txt").read_text().replace("${context}", context)
+    def ready(spec):
+        provider = spec.split(":")[0]
+        if provider == "elevenlabs":
+            return elevenlabs_ready()
+        key = {"mistral": "MISTRAL_API_KEY", "deepgram": "DEEPGRAM_API_KEY"}.get(provider, "GEMINI_API_KEY")
+        return key in cfg["keys"] and not provider_paused(spec)
+
+    chain = [s for s in cfg["faithful_chain"] if ready(s)]
+    extra = [s for s in cfg["extra_chain"] if ready(s)]
+    sec = audio_seconds(wav)
+    # A fixed 30 s cut off 6-minute dictations mid-upload; scale the wait and the hedge with the audio.
+    cfg = dict(cfg, faithful_timeout=max(cfg["faithful_timeout"], 15 + 0.2 * sec),
+               hedge_after_sec=max(cfg["hedge_after_sec"], 0.12 * sec))
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=len(chain) + len(extra) or 1)
+    futures, nxt, extras = {}, 0, {}
+    def start(n):
+        nonlocal nxt
+        for _ in range(n):
+            if nxt < len(chain):
+                futures[pool.submit(run_provider, chain[nxt], cfg, prompt, wav)] = chain[nxt]
+                nxt += 1
+    start(cfg["race_first"])
+    for s in extra:
+        futures[pool.submit(run_provider, s, cfg, prompt, wav)] = s
+    t0 = time.time()
+    deadline, hedge_at, best = t0 + cfg["faithful_timeout"], t0 + cfg["hedge_after_sec"], None
+    try:
+        while futures and time.time() < deadline:
+            primary_left = any(s in chain for s in futures.values())
+            if best is None and not primary_left and nxt >= len(chain) and extras:
+                break                                     # every primary failed: an extra stands in
+            until = min(deadline, hedge_at if nxt < len(chain) and best is None else deadline)
+            done, _ = concurrent.futures.wait(futures, timeout=max(until - time.time(), 0.05),
+                                              return_when=concurrent.futures.FIRST_COMPLETED)
+            for f in done:
+                spec = futures.pop(f)
+                try:
+                    text = polish(f.result())
+                except Exception as e:
+                    log(f"{spec} failed: {type(e).__name__}: {e}")
+                    if spec in chain and best is None:
+                        start(1)
+                    continue
+                if spec not in chain:
+                    extras[spec] = text
+                elif spec.startswith("elevenlabs"):
+                    if best:
+                        extras[best[1]] = best[0]
+                    best = (text, spec)
+                    deadline = min(deadline, time.time() + cfg["extra_grace_sec"])
+                elif best is None:
+                    best = (text, spec)
+                    el_left = any(s.startswith("elevenlabs") for s in futures.values())
+                    deadline = min(deadline, time.time() + (cfg["el_grace_sec"] if el_left else cfg["extra_grace_sec"]))
+                else:
+                    extras[spec] = text
+            if best is None and time.time() >= hedge_at and nxt < len(chain):
+                start(1)
+                hedge_at = time.time() + cfg["hedge_after_sec"]
+            if best is None and not any(s in chain for s in futures.values()) and nxt < len(chain):
+                start(1)
+        if best is None and extras:
+            spec = next(iter(extras))
+            best = (extras.pop(spec), spec)
+        if best:
+            return best[0], f"faithful:{best[1]}", list(extras.values())
+        return handy_text, "handy", []
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
+def split_audio(wav, lo=45, hi=75):
+    """Cut a long recording at the quietest 50 ms between lo and hi seconds, so the pieces can be transcribed
+    in parallel: a 6-minute dictation then takes about as long as a 40-second one."""
+    import array, wave
+    with wave.open(str(wav)) as w:
+        rate, width, ch, n = w.getframerate(), w.getsampwidth(), w.getnchannels(), w.getnframes()
+        data = w.readframes(n)
+    if width != 2 or ch != 1 or n / rate <= hi:
+        return [wav]
+    pcm, step = array.array("h", data), rate // 20
+    energy = [sum(abs(x) for x in pcm[i:i + step:4]) for i in range(0, len(pcm), step)]
+    cuts, start = [], 0
+    while (len(pcm) - start) / rate > hi:
+        a, b = (start + lo * rate) // step, (start + hi * rate) // step
+        best = min(range(a, b), key=lambda k: energy[k])
+        cuts.append(best * step + step // 2)
+        start = cuts[-1]
+    out, bounds = [], [0] + cuts + [len(pcm)]
+    for i in range(len(bounds) - 1):
+        p = Path(tempfile.gettempdir()) / f"{Path(wav).stem}-c{i}.wav"
+        with wave.open(str(p), "wb") as w:
+            w.setnchannels(1), w.setsampwidth(2), w.setframerate(rate)
+            w.writeframes(pcm[bounds[i]:bounds[i + 1]].tobytes())
+        out.append(p)
+    return out
+
+
+def cut_wav(wav, a, b, tag):
+    import wave
+    with wave.open(str(wav)) as w:
+        rate = w.getframerate()
+        w.setpos(int(a * rate))
+        data = w.readframes(int((b - a) * rate))
+    p = Path(tempfile.gettempdir()) / f"{Path(wav).stem}-{tag}.wav"
+    with wave.open(str(p), "wb") as o:
+        o.setnchannels(1), o.setsampwidth(2), o.setframerate(rate)
+        o.writeframes(data)
+    return p
+
+
+def from_stream(wait=4):
+    """What handy-stream's live session made of this dictation: {"text", "raw", "source", "pasted"}, or {} when
+    there is none (daemon down, microphone useless, stream failed): then the old path runs on Handy's WAV."""
+    req = urllib.request.Request("http://127.0.0.1:12398", json.dumps({"wait": wait}).encode(), method="POST")
+    try:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=wait + 2) as r:
+            return json.load(r) or {}
+    except Exception as e:
+        log(f"handy-stream: {type(e).__name__}: {e}")
+        return {}
+
+
+def join_parts(res, prefix=""):
+    n = min(len(x) for _, _, x in res)  # an extra transcript helps only if every part has one
+    extras = [" ".join(x[i] for _, _, x in res) for i in range(n)]
+    return " ".join(t for t, _, _ in res), prefix + "+".join(sorted({s for _, s, _ in res})), extras
+
+
+def transcribe_long(cfg, wav, context, handy_text, stream=False):  # stream: unused, the live path is in main()
+    parts = split_audio(wav)
+    if len(parts) == 1:
+        return transcribe(cfg, wav, context, handy_text)
+    log(f"{len(parts)} parts in parallel")
+    cfg = dict(cfg, race_first=1)  # Gemini's free tier allows 15 requests a minute: no second model per part
+    try:
+        with concurrent.futures.ThreadPoolExecutor(len(parts)) as ex:
+            res = list(ex.map(lambda p: transcribe(cfg, p, context, ""), parts))
+    finally:
+        for p in parts:
+            p.unlink(missing_ok=True)
+            (Path(tempfile.gettempdir()) / (p.stem + ".flac")).unlink(missing_ok=True)
+    if any(src == "handy" for _, src, _ in res):  # a part failed everywhere: the local text covers all of it
+        return handy_text, "handy", []
+    return join_parts(res)
+
+
+class DeepgramLive:
+    """One Deepgram nova-3 live socket. feed() audio (16 kHz mono s16le), stop() asks for the last phrase.
+    Finished phrases land in .finals as (text, start, end) and their words in .words; on_final(message, text) is
+    called from the socket's thread for each of them."""
+    URL = ("wss://api.deepgram.com/v1/listen?model=nova-3&language={lang}&encoding=linear16&sample_rate=16000"
+           "&channels=1&interim_results=true&smart_format=true&punctuate=true&endpointing=300")
+
+    def __init__(self, cfg, lang, on_final=None):
+        self.cfg, self.lang, self.on_final = cfg, lang, on_final
+        self.audio, self.finals, self.words, self.covered = queue.Queue(), [], [], 0.0
+        self.on_interim = None
+        self.last = threading.Event()  # Deepgram answered the Finalize, or the socket is dead
+        self.error, self.ws, self.closing = None, None, False
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self):
+        try:
+            if os.environ.get("HANDY_BENCH_FAIL_STREAM") == "1":
+                raise ConnectionError("stream failure injected (HANDY_BENCH_FAIL_STREAM)")
+            from websockets.sync.client import connect
+            key = self.cfg["keys"]["DEEPGRAM_API_KEY"]
+            # the socket opens while Gleb talks (0.5-1.5 s through the proxy): audio waits in the queue meanwhile
+            with connect(self.URL.format(lang=self.lang) + keyterms(), additional_headers={"Authorization": f"Token {key}"},
+                         proxy=PROXY, ssl=ssl_ctx(), open_timeout=10, close_timeout=1) as ws:
+                self.ws = ws
+                if self.closing:  # close() came while connecting: it had no socket to close, KeepAlive would hold it forever
+                    return
+                threading.Thread(target=self.send, args=(ws,), daemon=True).start()
+                for msg in ws:
+                    self.on_message(json.loads(msg))
+            if not self.last.is_set() and not self.closing:
+                raise ConnectionError("Deepgram closed the stream before the last phrase")
+        except Exception as e:
+            self.error = e
+            log(f"live {self.lang}: {type(e).__name__}: {str(e)[:200]}")
+        finally:
+            self.last.set()
+
+    def send(self, ws):
+        try:
+            while True:
+                try:
+                    b = self.audio.get(timeout=5)
+                except queue.Empty:  # a warmed-up socket waiting for the next dictation: Deepgram drops it after 10 s
+                    ws.send(json.dumps({"type": "KeepAlive"}))
+                    continue
+                if b is None:
+                    break
+                ws.send(b)
+            ws.send(json.dumps({"type": "Finalize"}))
+        except Exception as e:
+            self.error = self.error or e
+            self.last.set()
+
+    def on_message(self, m):
+        if m.get("type") != "Results":
+            return
+        if m.get("is_final"):
+            alt = m["channel"]["alternatives"][0]
+            t = alt["transcript"].strip()
+            self.words += [((w["start"] + w["end"]) / 2, w.get("punctuated_word") or w["word"]) for w in alt.get("words", [])]
+            if t:
+                self.finals.append((t, m["start"], m["start"] + m["duration"]))
+            self.covered = m["start"] + m["duration"]
+            if self.on_final:
+                self.on_final(m, t)
+        elif self.on_interim:
+            self.on_interim(m, m["channel"]["alternatives"][0]["transcript"].strip())
+        if m.get("from_finalize"):
+            self.last.set()
+
+    def feed(self, pcm):
+        self.audio.put(pcm)
+
+    def stop(self):
+        self.audio.put(None)
+
+    def text_between(self, a, b, timeout):
+        """Words said between a and b seconds; waits until this socket has heard that far."""
+        end = time.time() + timeout
+        while self.covered < b - 0.1 and not self.last.is_set() and time.time() < end:
+            time.sleep(0.02)
+        return " ".join(w for t, w in self.words if a <= t < b)
+
+    def close(self):
+        self.closing = True
+        try:
+            if self.ws:
+                self.ws.send(json.dumps({"type": "CloseStream"}))
+                self.ws.close()
+        except Exception:
+            pass
+
+
+class VoxtralLive(DeepgramLive):
+    """Mistral's Voxtral realtime socket, the same interface as DeepgramLive. It sends text deltas without timings:
+    a word is dated by the audio sent when it arrived, minus the model's delay. No vocabulary or language settings
+    (the 2602 model rejects both)."""
+    URL = "wss://api.mistral.ai/v1/audio/transcriptions/realtime?model={model}"
+    DELAY = 0.48
+
+    def run(self):
+        try:
+            if os.environ.get("HANDY_BENCH_FAIL_STREAM") == "1":
+                raise ConnectionError("stream failure injected (HANDY_BENCH_FAIL_STREAM)")
+            from websockets.sync.client import connect
+            self.sent = 0.0
+            with connect(self.URL.format(model=self.lang), additional_headers={
+                    "Authorization": "Bearer " + self.cfg["keys"]["MISTRAL_API_KEY"]},
+                    proxy=PROXY, ssl=ssl_ctx(), open_timeout=10, close_timeout=1) as ws:
+                self.ws = ws
+                if self.closing:
+                    return
+                ws.send(json.dumps({"type": "session.update", "session": {
+                    "audio_format": {"encoding": "pcm_s16le", "sample_rate": 16000},
+                    "target_streaming_delay_ms": int(self.DELAY * 1000)}}))
+                threading.Thread(target=self.send, args=(ws,), daemon=True).start()
+                for msg in ws:
+                    m = json.loads(msg)
+                    if m.get("type") == "transcription.text.delta":
+                        t = max(self.sent - self.DELAY, 0.0)
+                        self.words += [(t, w) for w in m["text"].split()]
+                        self.covered = t
+                    elif m.get("type") == "transcription.done":
+                        self.last.set()
+                        return
+        except Exception as e:
+            self.error = e
+            log(f"live voxtral: {type(e).__name__}: {str(e)[:200]}")
+        finally:
+            self.last.set()
+
+    def send(self, ws):
+        try:
+            while (b := self.audio.get()) is not None:
+                for i in range(0, len(b), 262144):  # the API's cap per message
+                    ws.send(json.dumps({"type": "input_audio.append", "audio": base64.b64encode(b[i:i + 262144]).decode()}))
+                self.sent += len(b) / 32000
+            ws.send(json.dumps({"type": "input_audio.flush"}))
+            ws.send(json.dumps({"type": "input_audio.end"}))
+        except Exception as e:
+            self.error = self.error or e
+            self.last.set()
+
+    def close(self):
+        self.closing = True
+        try:
+            if self.ws:
+                self.ws.close()
+        except Exception:
+            pass
+
+
+class LiveSession:
+    """Deepgram live while Gleb is still talking: audio goes up as it is recorded, every finished phrase is cleaned
+    in the background, so after the stop only Deepgram's last phrase (0.2-0.5 s) and a short tail remain.
+    Two sockets, language=ru (main: whole Russian phrases) and language=multi (English terms Gleb mixes in, which
+    ru writes as Cyrillic nonsense); the cleanup merges them like it merged the batch transcripts.
+    GigaAM from Handy is not merged here: it arrives 0.7 s (p90 1.4 s) after the stop, the whole budget (diag 06.12).
+    feed() during the recording, finish() -> text. Any failure of the main socket: with fallback=True the recorded
+    audio goes the old way (file race + clean), else finish() returns None and the caller uses Handy's WAV."""
+
+    def __init__(self, cfg=None, context=None, app="", fallback=True):
+        self.cfg = cfg or load_config()
+        self.context = (CONF / "context.txt").read_text() if context is None else context
+        self.app, self.use_fallback = app, fallback
+        self.pcm = bytearray()
+        langs = self.cfg["stream_languages"]
+        self.streams = [DeepgramLive(self.cfg, lang, self.on_final if not i else None) for i, lang in enumerate(langs)]
+        if self.cfg["stream_voxtral"]:
+            self.streams.append(VoxtralLive(self.cfg, self.cfg["stream_voxtral"]))
+        self.main = self.streams[0]
+        self.main.on_interim = self.on_interim
+        self.cut, self.t_cut, self.chunks = 0, 0.0, []  # main.finals[:cut] went to the cleanup as (raw, future)
+        self.spec = None  # (text, future): the unfinished phrase as heard so far, cleaned on the chance Gleb stops now
+        self.vox = None   # (start, end, future): the batch ASR of the unfinished part's audio, for that cleanup
+        self.raw, self.source, self.fallback = "", "", False
+        self.pool = concurrent.futures.ThreadPoolExecutor(8)
+        self.lock = threading.Lock()
+
+    def on_final(self, m, t):
+        if m.get("from_finalize"):
+            return  # the stop: finish() takes the tail with every word of the other sockets
+        if m.get("speech_final") or t.endswith((".", "?", "!", "…")):
+            self.flush(self.cfg["stream_chunk_words"])
+            if m.get("speech_final"):  # a pause: if it is the end, the cleanup of exactly this text is what we need
+                self.on_interim(m, "", pause=True)
+        elif sum(len(f[0].split()) for f in self.main.finals[self.cut:]) > 60:  # no pause for long: do not pile up
+            self.flush(0)
+
+    def on_interim(self, m, t, pause=False):
+        """Clean the phrase in progress speculatively: if Gleb stops now, its cleanup is (nearly) done already and
+        only the last few words are pasted raw. One such request at a time."""
+        with self.lock:
+            text = " ".join([f[0] for f in self.main.finals[self.cut:]] + [t]).strip()
+            n = len(text.split())
+            if n < 4 or not self.cfg["stream_speculate"]:
+                return
+            # the cleanup models are rate-limited (Groq 7000 tokens a minute, one request ~4000): a new guess only every
+            # 12 words, or on a pause (if the last is done); every 6 hit the limit within a minute (07.12)
+            if self.spec and (not self.spec[1].done() or (not pause and n - len(self.spec[0].split()) < 12)
+                              or (pause and self.spec[0] == polish(text))):
+                return
+            end = m["start"] + m["duration"]
+            if self.cfg["stream_batch"] and self.cfg["stream_speculate_batch"] and end - self.t_cut >= 3 and (
+                    not self.vox or (self.vox[2].done() and end - self.vox[1] >= 2)):
+                self.vox = (self.t_cut, end, self.pool.submit(self.batch, self.t_cut, end))
+            vox = self.vox if self.vox and self.vox[0] == self.t_cut and self.vox[2].done() else None
+            text = polish(text)
+            local = self.pool.submit(self.local, self.t_cut, end) if self.cfg["stream_local"] else None
+            self.spec = (text, self.pool.submit(self.clean_chunk, text, self.t_cut, end, vox and vox[2], 0, True, local))
+
+    def flush(self, min_words, last=False):
+        with self.lock:
+            got = self.main.finals[self.cut:]
+            text = " ".join(f[0] for f in got)
+            if not text or len(text.split()) < min_words:
+                return
+            a, b = self.t_cut, float("inf") if last else got[-1][2]
+            self.cut, self.t_cut = self.cut + len(got), b
+            if not last:
+                self.spec = self.vox = None
+            text = polish(text)
+            batch = None if last or not self.cfg["stream_batch"] else self.pool.submit(self.batch, a, b)
+            local = None if last or not self.cfg["stream_local"] else self.pool.submit(self.local, a, b)
+            self.chunks.append((text, self.pool.submit(self.clean_chunk, text, a, b, batch, 2.0, False, local)))
+
+    def slice_wav(self, a, b):
+        import wave
+        p = Path(tempfile.gettempdir()) / f"handy-live-{time.time_ns()}.wav"
+        with wave.open(str(p), "wb") as w:
+            w.setnchannels(1), w.setsampwidth(2), w.setframerate(16000)
+            w.writeframes(bytes(self.pcm[int(max(a - 0.2, 0) * 16000) * 2:int((b + 0.2) * 16000) * 2]))
+        return p
+
+    def local(self, a, b):
+        """The chunk's audio through Handy's GigaAM v4: hears Russian best of the fast ones (10.7 % WER, 12-10)."""
+        p = self.slice_wav(a, b)
+        try:
+            return polish(local_asr(p, self.cfg["stream_local"], 20))
+        finally:
+            p.unlink(missing_ok=True)
+
+    def batch(self, a, b):
+        """The chunk's audio through a file ASR (Voxtral) while Gleb keeps talking: the most accurate opinion."""
+        p = self.slice_wav(a, b)
+        try:
+            return polish(run_provider(self.cfg["stream_batch"], self.cfg, "", p))
+        finally:
+            p.unlink(missing_ok=True)
+            (Path(tempfile.gettempdir()) / (p.stem + ".flac")).unlink(missing_ok=True)
+
+    def clean_chunk(self, text, a, b, batch=None, wait=2.0, extra=False, local=None):
+        # the merge prompt reads the LAST transcript as the local Russian model: GigaAM v4 goes last when it is
+        # there, before it Deepgram ru
+        alts = [polish(x) for x in (s.text_between(a, b, wait) for s in self.streams[1:]) if x]
+        try:
+            main = batch.result(timeout=10) if batch else None
+        except Exception as e:
+            log(f"live batch: {type(e).__name__}: {str(e)[:200]}")
+            main = None
+        if main and extra:  # a batch reading of an earlier part of the phrase: one more opinion, Deepgram stays main
+            alts = [main] + alts
+        elif main:
+            text, alts = main, alts + [text]
+        try:
+            giga = local.result(timeout=5) if local else ""
+        except Exception as e:
+            log(f"live local: {type(e).__name__}: {str(e)[:200]}")
+            giga = ""
+        if giga:
+            alts = alts + [giga]
+        out = clean(self.cfg, text, self.context, "deepgram-live", self.app, alt=alts, background=True)
+        if out[1].endswith("+fast") and batch is not None and len(text.split()) >= self.cfg["clean_min_words"]:
+            time.sleep(1)  # every model failed (rate limits): a finished chunk has time for one more try
+            out = clean(self.cfg, text, self.context, "deepgram-live", self.app, alt=alts, background=True)
+        return out
+
+    def feed(self, pcm):
+        self.pcm += pcm
+        for s in self.streams:
+            s.feed(bytes(pcm))
+
+    def finish(self):
+        t0 = time.time()
+        for s in self.streams:
+            s.stop()
+        self.main.last.wait(self.cfg["stream_final_sec"])
+        # a Finalize answer that does not reach the end of the audio (seen once: the last 1.5 s of words were lost)
+        # means more words are on the way: wait for them within the same limit
+        end = len(self.pcm) / 32000 - 0.3
+        while self.main.covered < end and self.main.error is None and time.time() < t0 + self.cfg["stream_final_sec"]:
+            time.sleep(0.02)
+        if self.main.covered < end and self.main.error is None:
+            log(f"live: Deepgram heard up to {self.main.covered:.1f}s of {end + 0.3:.1f}s")
+        text, err = None, self.main.error
+        if err is None and self.main.last.is_set():
+            n, spec = len(self.chunks), self.spec
+            self.flush(1, last=True)
+            tail = self.chunks[-1] if len(self.chunks) > n else None
+            deadline = t0 + self.cfg["stream_wait_sec"]
+            parts, models = [], set()
+            for raw, fut in self.chunks:
+                try:
+                    out, src = fut.result(timeout=max(deadline - time.time(), 0.01))
+                    models.add(src.split("+clean:")[1] if "+clean:" in src else "fast")
+                except Exception:
+                    out = splice(spec[0], spec[1].result(), raw) if tail and raw is tail[0] and spec and spec[1].done() else None
+                    models.add("spec" if out else "late")
+                    out = out or clean_fast(raw)  # the model was late: the local pass
+                parts.append(out)
+            self.raw = " ".join(raw for raw, _ in self.chunks)
+            text = tidy(join_cleaned(parts))
+            self.source = "live:deepgram+clean:" + "/".join(sorted(models))
+        elif err is None:
+            err = TimeoutError(f"no last phrase in {self.cfg['stream_final_sec']} s")
+        threading.Thread(target=self.close, daemon=True).start()
+        if text:
+            log(f"live: {len(self.chunks)} chunks, {self.source}, {time.time() - t0:.2f}s after stop")
+            return text
+        log(f"live failed ({type(err).__name__ if err else 'empty text'}), old path")
+        return self.old_path() if self.use_fallback else None
+
+    def close(self):
+        for s in self.streams:
+            s.close()
+        self.pool.shutdown(wait=False)
+
+    def old_path(self):
+        import wave
+        self.fallback = True
+        p = Path(tempfile.gettempdir()) / f"handy-live-{time.time_ns()}.wav"
+        with wave.open(str(p), "wb") as w:
+            w.setnchannels(1), w.setsampwidth(2), w.setframerate(16000)
+            w.writeframes(bytes(self.pcm))
+        try:
+            text, src, extras = transcribe_long(self.cfg, p, self.context, "")
+        finally:
+            p.unlink(missing_ok=True)
+            (Path(tempfile.gettempdir()) / (p.stem + ".flac")).unlink(missing_ok=True)
+        if src == "handy":
+            return ""
+        self.raw = text
+        # the stream is dead and this dictation is slow anyway: let the model clean it, as before the stream
+        text, self.source = clean(self.cfg, text, self.context, src, self.app, alt=extras, background=True)
+        return text
+
+
+def splice(snap, cleaned, final):
+    """cleaned is the cleanup (text, source) of snap, an earlier reading of the phrase Deepgram finally heard as final:
+    the cleaned text plus final's words after snap, or None when final reads snap too differently."""
+    if cleaned[1].endswith(("deepgram-live", "raw")) or "+clean:" not in cleaned[1]:
+        return None
+    norm = lambda w: re.sub(r"[^\wё]", "", w.lower())
+    a, b = [norm(w) for w in snap.split()], final.split()
+    blocks = [x for x in difflib.SequenceMatcher(None, a, [norm(w) for w in b], autojunk=False).get_matching_blocks() if x.size]
+    if not blocks or len(a) - sum(x.size for x in blocks) > max(2, 0.2 * len(a)) or len(a) - (blocks[-1].a + blocks[-1].size) > 2:
+        return None
+    j = blocks[-1].b + blocks[-1].size + len(a) - (blocks[-1].a + blocks[-1].size)  # the snapshot's last words, revised
+    rest = " ".join(b[j:])
+    if not rest:
+        return cleaned[0]
+    rest, head = polish(rest), cleaned[0].rstrip()
+    if not head.endswith((".", "?", "!", "…")) and rest[:1].lower() == b[j][:1].lower():
+        rest = b[j][0] + rest[1:]  # polish() capitalised it as a sentence start; mid-sentence it keeps Deepgram's case
+    return head + " " + rest
+
+
+def live_session(cfg=None, context=None, app="", fallback=True):
+    return LiveSession(cfg, context, app, fallback)
+
+
+def audio_seconds(wav):
+    import wave
+    with wave.open(str(wav)) as w:
+        return w.getnframes() / w.getframerate()
+
+
+HANDY_BIN = os.environ.get("HANDY_BIN", "/Applications/Handy.app/Contents/MacOS/handy")
+
+
+def local_asr(wav, model, timeout=300):
+    """Handy's own engine on a WAV (headless CLI), "" on any failure."""
+    try:
+        p = subprocess.run([HANDY_BIN, "--transcribe-file", str(wav), "--model", model, "--json"],
+                           capture_output=True, text=True, timeout=timeout)
+    except Exception as e:
+        log(f"local asr: {type(e).__name__}: {e}")
+        return ""
+    for line in reversed(p.stdout.strip().splitlines()):
+        if line.startswith("{"):
+            return json.loads(line).get("text", "")
+    log(f"local asr failed: {(p.stderr or p.stdout)[-200:]}")
+    return ""
+
+
+def local_whisper(wav):
+    model = "handy-computer/whisper-large-v3-turbo-gguf/whisper-large-v3-turbo-Q8_0.gguf"
+    p = subprocess.run([HANDY_BIN, "--transcribe-file", str(wav),
+                        "--model", model, "--json"], capture_output=True, text=True, timeout=300)
+    for line in reversed(p.stdout.strip().splitlines()):
+        if line.startswith("{"):
+            return json.loads(line).get("text", "")
+    return ""
+
+
+def rewrite(cfg, transcript, context, source):
+    prompt = (CONF / "prompt.txt").read_text().replace("${context}", context).replace("${transcript}", transcript)
+    for model in cfg["prompt_models"]:
+        try:
+            out = gemini(model, prompt, None, cfg["key"], cfg["prompt_timeout"])
+            if cfg["prompt_append_original"]:
+                out += "\n\n---\nДословно (голосом, может содержать ошибки распознавания):\n" + transcript
+            return out, f"{source}+prompt:{model}"
+        except Exception as e:
+            log(f"{model} failed: {type(e).__name__}: {e}")
+    return transcript, source
+
+
+def split_chunks(text, words):
+    """Sentences grouped into ~words-long chunks: one long request makes the model summarise, chunks keep detail."""
+    out, cur, n = [], [], 0
+    for s in re.split(r"(?<=[.!?…])\s+", text):
+        cur.append(s)
+        n += len(s.split())
+        if n >= words:
+            out.append(" ".join(cur))
+            cur, n = [], 0
+    if cur:
+        out.append(" ".join(cur))
+    return out
+
+
+_RIVER_KEY = None
+
+
+def deepseek(model, prompt, text, timeout):
+    """DeepSeek V4.1 Flash on River, thinking off: ~1 s for a phrase."""
+    global _RIVER_KEY
+    if _RIVER_KEY is None:
+        _RIVER_KEY = subprocess.run(["security", "find-generic-password", "-s", "pi-river", "-w"],
+                                    capture_output=True, text=True).stdout.strip()
+    body = {"model": model, "temperature": 0, "thinking": {"type": "disabled"},
+            "max_tokens": 2 * len(text.split()) + 120,
+            "messages": [{"role": "system", "content": prompt}, {"role": "user", "content": text}]}
+    _, raw = net("api.river.ai", "POST", "/v1/chat/completions",
+                 {"Authorization": f"Bearer {_RIVER_KEY}", "Content-Type": "application/json"},
+                 json.dumps(body).encode(), timeout)
+    d = json.loads(raw or b"{}")
+    if "choices" not in d:
+        raise RuntimeError(raw[:200].decode(errors="replace"))
+    if d["choices"][0].get("finish_reason") == "length":  # cut by max_tokens: the tail of the dictation would be lost
+        raise RuntimeError("truncated by max_tokens")
+    return d["choices"][0]["message"]["content"].strip()
+
+
+def groq(model, prompt, text, timeout, key):
+    """Groq: qwen3.8-27b was the fastest cleanup provider in the 2026-12-06 measurement (0.42-0.64 s a phrase)."""
+    if not key:
+        raise RuntimeError("no GROQ_API_KEY")
+    body = {"model": model, "temperature": 0, "max_tokens": 2 * len(text.split()) + 120,
+            "messages": [{"role": "system", "content": prompt}, {"role": "user", "content": text}]}
+    _, raw = net("api.groq.com", "POST", "/openai/v1/chat/completions",
+                 {"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                 json.dumps(body).encode(), timeout)
+    d = json.loads(raw or b"{}")
+    if "choices" not in d:
+        raise RuntimeError(raw[:200].decode(errors="replace"))
+    if d["choices"][0].get("finish_reason") == "length":  # cut by max_tokens: the tail of the dictation would be lost
+        raise RuntimeError("truncated by max_tokens")
+    return d["choices"][0]["message"]["content"].strip()
+
+
+FUSE = """
+
+This time the input is several machine transcripts of the SAME speech, labelled A, B, C… A is the main one, from the most accurate cloud model available. The LAST one is from a local Russian model (GigaAM v4): it often hears Russian words right where the others slipped, but writes some English terms in Cyrillic. Any in between come from other cloud models. The extra transcripts may start or end a little earlier or later than A. Where they differ, pick what Gleb most likely actually said (sense, sound, vocabulary, screen); a word two transcripts agree on usually wins. Keep A's boundaries. Then clean the result by all the rules above and output only the final text."""
+
+
+def clean_one(cfg, spec, prompt, chunk, alt=None):
+    provider, model = spec.split(":", 1)
+    text = chunk
+    if alt:
+        prompt, text = prompt + FUSE, "\n\n".join(f"{'ABCDEF'[i]}:\n{t}" for i, t in enumerate([chunk, *alt]))
+    try:
+        if provider == "deepseek":
+            out = deepseek(model, prompt, text, cfg["clean_timeout"])
+        elif provider == "groq":
+            out = groq(model, prompt, text, cfg["clean_timeout"], cfg["keys"].get("GROQ_API_KEY", ""))
+        else:
+            out = gemini(model, prompt + "\n\nТекст:\n" + text, None, cfg["key"], cfg["clean_timeout"])
+    except Exception as e:
+        if any(s in str(e).lower() for s in ("429", "rate", "quota", "503")):
+            pause_provider("clean_" + provider, 0.05)  # 3 min cool-down, the next chunk goes to the other provider
+        raise
+    ratio = len(out.split()) / max(len(chunk.split()), 1)
+    if not 0.45 <= ratio <= 1.25:  # answered, summarised or dropped ideas instead of cleaning
+        raise ValueError(f"ratio {ratio:.2f}")
+    return out
+
+
+def alt_slices(alt, chunks):
+    """Cut the local transcript where the cloud one was cut, by word share, with a 10% overlap each side."""
+    words, total = alt.split(), sum(len(c.split()) for c in chunks)
+    out, pos = [], 0
+    for c in chunks:
+        n = len(c.split())
+        a, b = pos / total, (pos + n) / total
+        pad = 0.1 * n / total if len(chunks) > 1 else 0
+        out.append(" ".join(words[max(int((a - pad) * len(words)), 0):int((b + pad) * len(words)) + 1]))
+        pos += n
+    return out
+
+
+def clean_chunk(cfg, prompt, chunk, alt=None):
+    """Race the chain: start the first provider, add the next one if it errors or is slow; first valid text wins."""
+    chain = [s for s in cfg["clean_chain"] if not provider_paused("clean_" + s.split(":")[0])] or cfg["clean_chain"]
+    if not cfg["key"]:
+        chain = [s for s in chain if not s.startswith("gemini")]
+    if not cfg["keys"].get("GROQ_API_KEY"):
+        chain = [s for s in chain if not s.startswith("groq")]
+    hedge = cfg["clean_hedge_sec"] + 0.008 * len(chunk.split())
+    pool = concurrent.futures.ThreadPoolExecutor(len(chain) or 1)
+    futures, i = {}, 0
+    deadline = time.time() + cfg["clean_timeout"]
+    try:
+        while time.time() < deadline and (futures or i < len(chain)):
+            if not futures and i < len(chain):
+                futures[pool.submit(clean_one, cfg, chain[i], prompt, chunk, alt)] = chain[i]
+                i += 1
+            done, _ = concurrent.futures.wait(futures, timeout=hedge if i < len(chain) else deadline - time.time(),
+                                              return_when=concurrent.futures.FIRST_COMPLETED)
+            if not done and i < len(chain):
+                futures[pool.submit(clean_one, cfg, chain[i], prompt, chunk, alt)] = chain[i]
+                i += 1
+            for f in done:
+                spec = futures.pop(f)
+                try:
+                    return f.result(), spec.split(":", 1)[1]
+                except Exception as e:
+                    log(f"clean {spec} failed: {type(e).__name__}: {e}")
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    return clean_fast(chunk), "fast"
+
+
+def front_app():
+    try:
+        return subprocess.run(["osascript", "-e", 'tell application "System Events" to get name of first process '
+                               'whose frontmost is true'], capture_output=True, text=True, timeout=1).stdout.strip()
+    except Exception:
+        return ""
+
+
+SECRET = re.compile(r"(sk-[\w-]{8,}|xi-[\w-]{8,}|gh[pousr]_\w{20,}|AIza[\w-]{20,}|eyJ[\w.-]{20,}|[A-Fa-f0-9]{32,}|[\w-]{40,})")
+
+
+def screen_text(app, limit=6000):
+    """What Gleb is looking at, as a spelling reference (Wispr Flow reads the focused window the same way).
+    nvkv terminal only: the newest lines of every pane in its active tab; key-like strings are masked."""
+    if app != "tty7-app":
+        return ""
+    try:
+        m = json.loads((HOME / ".config/tty7/machine.json").read_text())
+        ws = max(m["workspaces"], key=lambda w: w.get("last_active", 0))
+        panes = json.loads(subprocess.run([NVKV, "--json", "pane", "ls"], capture_output=True, text=True,
+                                          timeout=1).stdout)["panes"]
+        out = [subprocess.run([NVKV, "capture", f"%{p['pane']}", "--plain", "--tail", "30"],
+                              capture_output=True, text=True, timeout=1).stdout
+               for p in panes if p.get("tab") == ws.get("active_tab") and p.get("live")]
+        return SECRET.sub("[скрыто]", "\n".join(out))[-limit:]
+    except Exception as e:
+        log(f"screen text: {type(e).__name__}: {e}")
+        return ""
+
+
+# Filler words in Gleb's dictation. Removed only where they are fillers: at a sentence start, or right before a
+# comma. Mid-phrase they may be the meaning ("типа данных", "то есть это значит"), so those stay.
+FILLER_ALWAYS = re.compile(r"(?<![\w-])(?:как\s+бы|это\s+самое)(?![\w-])\s*,?\s*", re.IGNORECASE)
+FILLER_COMMA = re.compile(r"(^|[.!?…]\s+|[,;:]\s*)(?:ну|короче|типа|значит|в\s+общем|то\s+есть|вот)\s*,\s*",
+                          re.IGNORECASE | re.MULTILINE)
+FILLER_START = re.compile(r"(^|[.!?…]\s+|[,;:]\s*)(?:ну|короче|типа)\s+", re.IGNORECASE | re.MULTILINE)
+# Mid-phrase «типа» is usually the meaning («переменную типа int», «типа данных»): only «… типа, …» goes here;
+# at a phrase start and between commas FILLER_START / FILLER_COMMA take it.
+FILLER_TIPA = re.compile(r"(?<=[\w)»])\s+типа\s*,", re.IGNORECASE)
+# «в пятницу, нет, в субботу» -> «в субботу»: the marker and the abandoned wording both go.
+CORRECTION = re.compile(r"(^|[.!?…]\s+|[,;:]\s*)([^.!?…,;:]+?),\s*((?:а\s+)?(?:точнее|вернее)\s*,?\s+|нет\s*,\s*)",
+                        re.IGNORECASE | re.MULTILINE)
+
+
+def strip_fillers(text):
+    def drop_comma(m):  # «Это, ну, работает» -> «Это работает»: one of the two commas goes with the filler
+        return " " if m.group(1).strip() in (",", ";", ":") else m.group(1)
+
+    text = FILLER_ALWAYS.sub("", text)
+    text = FILLER_TIPA.sub("", text)
+    prev = None
+    while prev != text:  # «ну, короче, типа» in a row
+        prev = text
+        text = FILLER_COMMA.sub(drop_comma, text)
+        text = FILLER_START.sub(r"\1", text)
+    return text
+
+
+def strip_repeats(text):
+    """Stutters and a word said twice in a row: keep one. A different short phrase is content and stays."""
+    prev = None
+    while prev != text:
+        prev = text
+        text = re.sub(r"(?<![\w-])([\wё-]+)\s*,?\s+\1(?![\w-])", r"\1", text, flags=re.IGNORECASE)
+    return text
+
+
+def strip_corrections(text):
+    def drop(m):
+        gone = m.group(2)
+        if len(gone.split()) > 3:  # a longer clause is usually real content, not a thrown-away start
+            return m.group(0)
+        if "нет" in m.group(3).lower() and len(gone.split()) < 2:  # «Да, нет, я не пойду»: the нет is the meaning
+            return m.group(0)
+        return m.group(1)
+
+    prev = None
+    while prev != text:
+        prev = text
+        text = CORRECTION.sub(drop, text)
+    return text
+
+
+def repair_terms(text):
+    """Gleb's vocabulary decides how a term is spelled: «main.java» -> «Main.java», «api» -> «API».
+    Only the spelling of a word already spoken changes, no new words appear."""
+    canon = {}
+    try:
+        lines = (CONF / "vocab.txt").read_text().splitlines()
+    except OSError:
+        return text
+    for line in lines:
+        w = line.strip()
+        if w and not w.startswith("#") and " " not in w and len(w) > 2:
+            canon.setdefault(w.lower(), w)
+    if not canon:
+        return text
+    return re.sub(r"(?<![\w-])[\wё.+#-]+(?![\w-])", lambda m: canon.get(m.group(0).lower(), m.group(0)), text)
+
+
+def clean_fast(text):
+    """Wispr-Flow style cleanup without a model: punctuation, sentence boundaries, fillers, false starts.
+    It only deletes noise and fixes spacing and case, so every word Gleb said stays: no rewording, no
+    shortening, no guessing at misheard words. This is the pass that runs after the stop, where the model's
+    0.5-3 s would blow the latency budget; the model cleans finished phrases during speech instead.
+    A short recording without obvious noise comes back unchanged, which is what a <4 s dictation needs."""
+    if not text or not text.strip():
+        return text
+    text = strip_hesitations(text)
+    text = strip_repeats(text)
+    text = strip_fillers(text)
+    text = strip_corrections(text)
+    for pat, rep in load_replacements():  # Gleb's own dictionary: hotkeys and terms spelled the way he says them
+        text = pat.sub(rep, text)
+    text = repair_terms(text)
+    text = re.sub(r"\s+([,.!?:;])", r"\1", text)
+    text = re.sub(r"\s{2,}", " ", text).strip()
+    text = re.sub(r"(^|[.!?…]\s+)([а-яёa-z])", lambda m: m.group(1) + m.group(2).upper(), text)
+    text = tidy(text)
+    if text and text[-1] not in ".!?…:;)]»\"'`":
+        text += "."
+    return text
+
+
+def join_cleaned(parts):
+    """Glue cleaned chunks. When two chunks share a boundary word (an overlap or a sentence cut in two), the
+    word is said once; nothing else is dropped, so no words are lost at the seams."""
+    out = ""
+    for part in parts:
+        part = (part or "").strip()
+        if not part:
+            continue
+        if out and out[-1] not in ".!?…":  # after a full stop a repeated word starts a new sentence
+            prev = out.split()[-1].strip(".,!?…:;()«»\"'").lower()
+            first = part.split()[0].strip(".,!?…:;()«»\"'").lower()
+            if prev and prev == first:
+                part = part.split(None, 1)[1] if len(part.split(None, 1)) > 1 else ""
+        if part:
+            out = (out + " " + part).strip()
+    return out
+
+
+_CLEANED = {}      # sha1(text) -> cleaned text: the same phrase cleaned while he was still talking
+_CLEANED_MAX = 64
+_CLEANED_LOCK = threading.Lock()  # handy-stream cleans pieces from several threads at once
+
+
+def noisy(text):
+    """Whether there is anything to clean. clean_fast deletes only noise, so it doubles as the detector:
+    same words before and after means the phrase is already clean."""
+    words = lambda t: re.findall(r"[a-zа-яё0-9]+", t.lower())
+    return len(words(clean_fast(text))) < len(words(text))
+
+
+def remember(text, cleaned):
+    with _CLEANED_LOCK:
+        _CLEANED[hashlib.sha1(text.encode()).hexdigest()] = cleaned
+        while len(_CLEANED) > _CLEANED_MAX:
+            _CLEANED.pop(next(iter(_CLEANED)))
+
+
+def clean(cfg, text, context, source, app="", alt=None, background=False):
+    """background: called while Gleb is still speaking (the stream node cleans finished phrases on a pause),
+    so the model may take its 0.5-3 s; the result is cached by the text hash and the same phrase at the stop
+    comes back from the cache. After the stop nothing but clean_fast() runs: a model call there costs the
+    user 0.5-3 s and the check budget for the whole stage is 0.5 s.
+    alt: the local model's transcript of the same audio. Merging it in cut meaning errors of a Gemini
+    transcript to ElevenLabs' level (Sonnet blind judge, 39 recordings, 2026-12-06)."""
+    if not cfg["clean"]:
+        return text, source
+    with _CLEANED_LOCK:
+        hit = _CLEANED.get(hashlib.sha1(text.encode()).hexdigest())
+    if hit and not background:  # cleaned during the pause, the phrase did not change since
+        return hit, source + "+cached"
+    if not background or len(text.split()) < cfg["clean_min_words"]:
+        return clean_fast(text), source + "+fast"
+    if len(text.split()) <= cfg["clean_skip_words"] and not noisy(text):
+        return clean_fast(text), source + "+fast"
+    prompt = (CONF / cfg["clean_prompt"]).read_text().replace("${context}", context).replace("${app}", app or "неизвестно")
+    prompt = prompt.replace("${vocab}", ", ".join(vocab()))
+    screen = screen_text(app) if cfg["clean_screen"] else ""
+    if screen:  # Gleb agreed on 2026-12-06 to send the terminal screen to the cleanup model
+        prompt += ("\n\nText on Gleb's screen right now (spelling reference only: use it to fix terms, names, commands "
+                   "and quoted messages he actually said; never copy anything from it he did not say):\n<<<\n"
+                   + screen + "\n>>>")
+    chunks = split_chunks(text, cfg["clean_chunk_words"])
+    alt = [a for a in ([alt] if isinstance(alt, str) else alt or []) if a and a.strip() != text.strip()]
+    per = [alt_slices(a, chunks) for a in alt]  # per[transcript][chunk]
+    alts = [[p[i] for p in per] or None for i in range(len(chunks))]
+    with concurrent.futures.ThreadPoolExecutor(min(len(chunks), 8)) as ex:
+        res = list(ex.map(lambda ca: clean_chunk(cfg, prompt, *ca), zip(chunks, alts)))
+    res = [guard_terms(c, a, r) for c, a, r in zip(chunks, alts, res)]
+    models = {m for _, m in res}
+    if models == {"fast"}:
+        out, tag = join_cleaned([t for t, _ in res]), f"{source}+fast"
+    else:
+        out, tag = tidy(join_cleaned([t for t, _ in res])), f"{source}+clean:{'/'.join(sorted(models))}"
+    remember(text, out)
+    return out, tag
+
+
+def unheard_terms(out, sources):
+    """Vocab terms in the cleanup that no transcript heard: the model turned «надиктую» into «на TikTok» (07.12),
+    the dictionary and the screen text tempt it."""
+    heard = " ".join(sources).lower()
+    low = out.lower()
+    return [t for t in vocab() if len(t) > 2 and t.lower() not in heard
+            and re.search(r"(?<!\w)" + re.escape(t.lower()) + r"(?!\w)", low)]
+
+
+def guard_terms(chunk, alts, res):
+    """A chunk whose cleanup brings in a term nobody heard goes out as clean_fast: a missed fix is better than
+    a word Gleb never said."""
+    bad = unheard_terms(res[0], [chunk] + list(alts or []))
+    if bad and res[1] != "fast":
+        log(f"cleanup added unheard {bad}: chunk goes out as clean_fast")
+        return clean_fast(chunk), "fast"
+    return res
+
+
+def tidy(text):
+    """Gleb hates stray Enters: at most one blank line, and none at all in a short message unless it is a list."""
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    if len(text.split()) < 120 and not re.search(r"^\s*(\d+[.)]|[-•])\s", text, re.M):
+        text = re.sub(r"\s*\n+\s*", " ", text)
+    return text
+
+
+def save_to_history(wav, raw, final):
+    """Handy's "Copy last transcript" and history show its own local text; store what was actually pasted."""
+    con = sqlite3.connect(HANDY / "history.db", timeout=5)
+    with con:
+        con.execute("update transcription_history set transcription_text = coalesce(?, transcription_text), "
+                    "post_processed_text = ? where file_name = ?", (raw, final, wav.name))
+    con.close()
+
+
+def press_cmd_v():
+    import ctypes
+    import ctypes.util
+    cg = ctypes.cdll.LoadLibrary(ctypes.util.find_library("CoreGraphics"))
+    cf = ctypes.cdll.LoadLibrary(ctypes.util.find_library("CoreFoundation"))
+    cg.CGEventCreateKeyboardEvent.restype = ctypes.c_void_p
+    cg.CGEventCreateKeyboardEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint16, ctypes.c_bool]
+    cg.CGEventSetFlags.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+    cg.CGEventPost.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
+    cf.CFRelease.argtypes = [ctypes.c_void_p]
+    ax = ctypes.cdll.LoadLibrary(ctypes.util.find_library("ApplicationServices"))
+    ax.AXIsProcessTrusted.restype = ctypes.c_bool
+    trusted = ax.AXIsProcessTrusted()
+    cmd, key_v = 1 << 20, 9
+    for down in (True, False):
+        ev = cg.CGEventCreateKeyboardEvent(None, key_v, down)
+        cg.CGEventSetFlags(ev, cmd)
+        cg.CGEventPost(0, ev)
+        cf.CFRelease(ev)
+        time.sleep(0.02)
+    return trusted
+
+
+UTF8_ENV = dict(os.environ, LANG="en_US.UTF-8", LC_CTYPE="en_US.UTF-8")
+
+
+def paste(text):
+    old = subprocess.run(["pbpaste"], capture_output=True, env=UTF8_ENV).stdout
+    subprocess.run(["pbcopy"], input=text.encode(), check=True, env=UTF8_ENV)
+    time.sleep(0.05)
+    try:
+        trusted = press_cmd_v()
+        if trusted is False:
+            log("warning: process is not trusted for accessibility, Cmd+V may be dropped")
+    except Exception as e:
+        log(f"CGEvent paste failed: {type(e).__name__}: {e}; falling back to osascript")
+        subprocess.run(["osascript", "-e", 'tell application "System Events" to keystroke "v" using command down'])
+    # restore the clipboard in the background so Handy hides its overlay right after the paste
+    f = tempfile.NamedTemporaryFile(delete=False)
+    f.write(old)
+    f.close()
+    subprocess.Popen(["/bin/sh", "-c", 'sleep 1; pbcopy < "$0"; rm -f "$0"', f.name], env=UTF8_ENV,
+                     start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+HEAD_FILLERS = {"ну", "типа", "вот", "короче", "так", "да", "слышь"}  # plus any «э», «а-э», «ммм», «хм»: see below
+
+
+def _words(text):
+    toks = text.split()
+    return toks, [re.sub(r"[^\w]", "", t.lower().replace("ё", "е")) for t in toks]
+
+
+def fuse_gigaam(text, giga):
+    """Put back what the live stream could not hear, from Handy's local GigaAM of the same dictation.
+    The stream's microphone wakes ~0.7 s after the press, Handy records from the press: «Не понял» was pasted
+    as «Понял» (07.12). Also «0 7» where GigaAM wrote «0,7». Nothing else is taken from GigaAM: it is weaker
+    on English terms, and the stream text is already cleaned."""
+    if not text or not giga:
+        return text
+    gt, gn = _words(giga)
+    st, sn = _words(text)
+    blocks = [b for b in difflib.SequenceMatcher(None, gn, sn, autojunk=False).get_matching_blocks() if b.size]
+    # the stream begins inside GigaAM's text (2+ words in a row agree) a few words after GigaAM's start
+    if blocks and blocks[0].b == 0 and blocks[0].size >= 2 and 0 < blocks[0].a <= 4:
+        head = [t for t, n in zip(gt[:blocks[0].a], gn[:blocks[0].a])
+                if n and n not in HEAD_FILLERS and not re.fullmatch(r"[аэмхы]+", n)]
+        if head:
+            h = " ".join(head).rstrip(".;:—-")  # a comma after the head stays: «Слушай, давай…»
+            first = st[0]
+            if re.match(r"[А-ЯЁ][а-яё-]*[,.!?:;]*$", first):  # an ordinary Russian word: it no longer starts the text
+                text = first[0].lower() + text[1:]
+            text = h[0].upper() + h[1:] + " " + text
+    for a, b in set(re.findall(r"(?<![\d,.])(\d+) (\d+)(?![\d,.])", text)):
+        if f"{a},{b}" in giga or f"{a}.{b}" in giga:
+            text = re.sub(rf"(?<![\d,.]){a} {b}(?![\d,.])", f"{a},{b}", text)
+    return text
+
+
+NVKV = str(Path.home() / "bin/nvkv")  # launchd has no ~/bin in PATH: "nvkv" alone failed every 2 s (07.12)
+
+
+def main():
+    handy_text = sys.argv[1] if len(sys.argv) > 1 else ""
+    t0 = time.time()
+    text, source, wav, raw, pasted = handy_text, "handy", None, None, False
+    app = concurrent.futures.ThreadPoolExecutor(1).submit(front_app)  # where the text goes: Telegram vs terminal
+    try:
+        cfg = load_config()
+        wav, prompt_mode = latest_recording(cfg["max_age_sec"])
+        context = (CONF / "context.txt").read_text()
+        live = {} if prompt_mode else from_stream()
+        if live.get("text"):  # handy-stream had the text ready on the stop (and maybe pasted it already)
+            text, source, raw, pasted = live["text"], live["source"], live.get("raw") or live["text"], live["pasted"]
+            fused = text if pasted else fuse_gigaam(text, handy_text)
+            if fused != text:
+                log(f"gigaam put back: {fused[:60]!r}")
+                text, source = fused, source + "+giga"
+        elif wav and (cfg["key"] or el_keys()):
+            text, source, extras = transcribe_long(cfg, wav, context, handy_text)
+            # Handy's own text now comes from GigaAM (as good as Whisper on Russian, weaker on English terms);
+            # re-running Whisper costs ~1/8 of the audio length, so only do it for short clips.
+            if source == "handy" and audio_seconds(wav) <= 60:
+                log("cloud failed, running local Whisper")
+                whisper_text = local_whisper(wav)
+                if len(whisper_text.split()) > len(handy_text.split()):
+                    text, source = polish(whisper_text), "local-whisper"
+            raw = text
+            if prompt_mode and len(text.split()) >= cfg["prompt_min_words"]:
+                text, source = rewrite(cfg, text, context, source)
+            elif not prompt_mode:
+                t_asr = time.time() - t0
+                text, source = clean(cfg, text, context, source, app.result(), alt=extras + [handy_text])
+                log(f"timing: asr {t_asr:.1f}s, clean {time.time() - t0 - t_asr:.1f}s, app {app.result()}")
+        else:
+            log(f"no fresh recording or key (wav={wav})")
+    except Exception as e:
+        log(f"error: {type(e).__name__}: {e}")
+    if wav:
+        (Path(tempfile.gettempdir()) / (wav.stem + ".flac")).unlink(missing_ok=True)
+    if not pasted:
+        paste(text)
+    if wav and source != "handy":
+        try:
+            save_to_history(wav, raw, text)
+        except Exception as e:
+            log(f"history update failed: {type(e).__name__}: {e}")
+    log(f"{'pasted by handy-stream' if pasted else 'pasted'} via {source} in {time.time() - t0:.1f}s, {len(text)} chars")
+    with (LOG.parent / "handy-gemini.jsonl").open("a") as f:
+        f.write(json.dumps({"time": time.strftime("%Y-%m-%d %H:%M:%S"), "wav": wav.name if wav else None,
+                            "source": source, "sec": round(time.time() - t0, 1), "handy": handy_text, "raw": raw, "final": text},
+                           ensure_ascii=False) + "\n")
+
+
+if __name__ == "__main__":
+    main()
+    # Handy keeps its overlay until this process exits, and Python's exit joins every pool thread:
+    # a losing ASR request still waiting on the network held the window 3-5 s after the paste (07.12)
+    os._exit(0)

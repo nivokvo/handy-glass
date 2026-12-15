@@ -1,0 +1,42 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>overlay preview</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden}
+body{background:#222 center/cover no-repeat}
+#root{position:fixed;left:50%;bottom:40px;width:400px;height:120px;transform:translateX(-50%)}
+/* preview only: imitate the native glass */
+.scard{backdrop-filter:blur(22px) saturate(1.8);-webkit-backdrop-filter:blur(22px) saturate(1.8);background:var(--pv-tint)!important}
+</style>
+<script>
+const q=new URLSearchParams(location.search);
+const L={};
+window.__TAURI_EVENT_PLUGIN_INTERNALS__={unregisterListener(){}};
+window.__TAURI_INTERNALS__={
+  transformCallback(cb){const id=Math.floor(Math.random()*1e9);window['_'+id]=cb;return id},
+  unregisterCallback(){},
+  async invoke(cmd,a){
+    if(cmd==='plugin:event|listen'){(L[a.event]??=[]).push(a.handler);return a.handler}
+    if(cmd==='get_app_settings')return {overlay_position:'bottom',theme:q.get('theme'),app_language:'en'};
+    return null;
+  }};
+const fire=(e,p)=>(L[e]||[]).forEach(h=>window['_'+h]({event:e,id:0,payload:p}));
+const dark=q.get('theme')==='dark';
+document.documentElement.style.setProperty('--pv-tint',dark?'rgba(30,30,34,.38)':'rgba(255,255,255,.42)');
+addEventListener('load',()=>setTimeout(async()=>{
+  document.body.style.backgroundImage='url('+q.get('bg')+')';
+  document.documentElement.dataset.theme=q.get('theme');
+  const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  fire('overlay-accent',Number(q.get('hue')));
+  const mode=q.get('mode');
+  if(mode==='work'){fire('show-overlay','transcribing')}
+  else{
+    fire('show-overlay',mode==='live'?'streaming':'recording');
+    fire('recording-ready');
+    if(mode==='live')fire('stream-text-event',{committed:'Привет, это проверка живого предпросмотра.',tentative:'Сейчас я говорю'});
+    const v=[.95,.8,.62,.5,.35,.3,.2,.1,.1,.1,.05,0,0,0,0,0];
+    for(let i=0;i<30;i++){fire('mic-level',v);await sleep(15)}
+  }
+  await sleep(700);document.title='ready';
+},300));
+</script></head>
+<body><div id="root"></div><script type="module" src="/src/overlay/main.tsx"></script></body></html>

@@ -1,0 +1,3 @@
+# regex => replacement, applied to the transcript before cleanup
+option\s+shift\s+пробел => Option+Shift+Space
+11\s+лабс => ElevenLabs

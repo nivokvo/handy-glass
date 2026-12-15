@@ -1,0 +1,8 @@
+# one term per line: how a term must be spelled in the cleaned text
+Main.java
+Option+Space
+Ollama
+TikTok
+useEffect
+Whisper
+API

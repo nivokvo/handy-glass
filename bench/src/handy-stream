@@ -1,0 +1,223 @@
+#!/Library/Frameworks/Python.framework/Versions/3.14/bin/python3
+"""Transcribe a Handy dictation while it is still being spoken.
+
+This daemon watches Handy's log; when recording starts it opens the same microphone itself and streams it to
+handy-gemini's live_session() (Deepgram live, phrases cleaned in the background). On the stop the text is ready in
+under a second: it pastes it itself (Option+Space only, if allowed to), so nobody waits for Handy's own GigaAM pass.
+When Handy then calls handy-gemini, it asks this daemon (POST /take) for the result: pasted already, a text to
+paste, or nothing, and then the old path runs on Handy's WAV. Any failure here ends in that old path.
+
+launchd: ~/Library/LaunchAgents/local.handy-stream.plist (ProcessType Interactive: a background process loses
+~75 % of the audio to throttling), started through HandyStream.app so macOS can ask for the microphone
+(a bare Python under launchd records silence). Port 12398, log ~/Library/Logs/handy-stream.log.
+"""
+import array, importlib.machinery, json, re, subprocess, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+HG = importlib.machinery.SourceFileLoader("hg", str(Path.home() / ".local/bin/handy-gemini")).load_module()
+LOG = Path.home() / "Library/Logs/com.pais.handy/handy.log"
+OUT = Path.home() / "Library/Logs/handy-stream.log"
+RATE = 16000
+CHECK_SEC = 2.0                      # the microphone self-check runs on the first 2 s
+WARM_SEC = 300                       # sockets opened after a dictation wait this long for the next one
+session = None                       # the recording in progress or the last one
+warm = None                          # (opened at, live session): connected in advance, saves 0.5-1.5 s of connect
+
+
+def log(msg):
+    with OUT.open("a") as f:
+        f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
+
+
+HG.log = lambda msg: log("hg: " + msg)
+
+
+def mic_problem(samples, elapsed):
+    """Why our capture is useless, or "": all zeros means macOS denied the microphone, a short buffer means
+    launchd throttles us (both seen on 06.12, diag §2)."""
+    if elapsed < CHECK_SEC:
+        return ""
+    if samples and not any(samples):
+        return "mic denied (silence)"
+    if len(samples) < 0.8 * RATE * elapsed:
+        return f"throttled ({len(samples) / RATE:.1f}s of {elapsed:.1f}s)"
+    return ""
+
+
+class Session:
+    def __init__(self, mic, binding, live):
+        self.t0, self.binding, self.live = time.time(), binding, live
+        self.pcm, self.stopped, self.bad, self.t_first = array.array("h"), None, "", None
+        self.done, self.result, self.taken = threading.Event(), None, False
+        self.lock, self.gave_up = threading.Lock(), False  # take() gave up: handy-gemini pastes, we must not
+        args = [HG.FFMPEG, "-hide_banner", "-loglevel", "error", "-f", "avfoundation", "-i", f":{mic}",
+                "-ac", "1", "-ar", str(RATE), "-f", "s16le", "pipe:1"]
+        self.proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.reader = threading.Thread(target=self.read, daemon=True)
+        self.reader.start()
+
+    def read(self):
+        checked = False
+        while True:
+            b = self.proc.stdout.read(3200)  # 0.1 s
+            if not b:
+                return
+            b = b[:len(b) // 2 * 2]
+            # avfoundation needs ~0.7 s to start: rate is measured from the first audio, not from Pressed,
+            # else every dictation looked "throttled" (07.12: 1.3 s of 2.1 s) and went the slow old way
+            self.t_first = self.t_first or time.time() - len(b) / 2 / RATE
+            self.pcm.frombytes(b)
+            if not self.bad:
+                self.live.feed(b)
+            if not checked and time.time() - self.t_first >= CHECK_SEC:
+                checked, self.bad = True, mic_problem(self.pcm, time.time() - self.t_first)
+                if self.bad:
+                    log(f"capture useless: {self.bad}; this dictation goes the old way")
+
+    def stop(self):
+        if self.stopped is not None:
+            return
+        self.stopped = time.time()
+        self.proc.terminate()
+        threading.Thread(target=self.finish, daemon=True).start()
+
+    def finish(self):
+        self.reader.join(1)  # ffmpeg flushes what it had buffered, read() feeds it and ends on EOF
+        text = None
+        try:
+            if not self.bad:
+                text = self.live.finish()
+            else:
+                threading.Thread(target=self.live.close, daemon=True).start()
+        except Exception as e:
+            log(f"live failed: {type(e).__name__}: {e}")
+        pasted = False
+        with self.lock:  # with take(): either it gets this result, or it gave up and only handy-gemini pastes
+            cfg = HG.load_config()
+            # a long dictation does not wait for Handy's GigaAM (~1 s a minute of audio): the head fix is not worth it
+            long = len(self.pcm) / RATE >= cfg.get("stream_paste_after_sec", 120)
+            if text and not self.gave_up and self.binding == "transcribe" and (cfg.get("stream_paste") or long):
+                pasted = paste(text)
+            self.result = {"text": text, "raw": self.live.raw, "source": self.live.source, "pasted": pasted} if text else None
+            self.done.set()
+        prewarm()  # dictations come in bursts: the next one finds its sockets open
+        log(f"recording stopped: {len(self.pcm) / RATE:.1f}s captured, "
+            f"{f'text in {time.time() - self.stopped:.2f}s' if text else 'no text'}{', pasted' if pasted else ''}")
+
+
+def paste(text):
+    """Paste right away instead of waiting for Handy; False (Handy's call to handy-gemini pastes) if macOS
+    would drop our Cmd+V: without Accessibility the keystroke silently vanishes and the text with it."""
+    import ctypes, ctypes.util
+    ax = ctypes.cdll.LoadLibrary(ctypes.util.find_library("ApplicationServices"))
+    ax.AXIsProcessTrusted.restype = ctypes.c_bool
+    if not ax.AXIsProcessTrusted():
+        log("no Accessibility permission: handy-gemini pastes")
+        return False
+    try:
+        HG.paste(text)
+        return True
+    except Exception as e:
+        log(f"paste failed: {type(e).__name__}: {e}")
+        return False
+
+
+def live_session():
+    """The warmed-up session if it is still alive, else a new one (it connects while Gleb talks, audio waits)."""
+    global warm
+    w, warm = warm, None
+    if w and time.time() - w[0] < WARM_SEC and w[1].main.error is None:
+        return w[1]
+    if w:
+        threading.Thread(target=w[1].close, daemon=True).start()
+    return HG.live_session(fallback=False)
+
+
+def prewarm():
+    global warm
+    try:
+        warm = (time.time(), HG.live_session(fallback=False))
+    except Exception as e:
+        log(f"prewarm failed: {type(e).__name__}: {e}")
+
+
+def take(wait):
+    """The stream's result for handy-gemini: waits until the stopped session is finished."""
+    s = session
+    if not s or s.taken or (s.stopped and time.time() - s.stopped > 30):
+        return {}
+    s.taken = True  # one answer per dictation: a later call must never get this text again
+    end = time.time() + 1
+    while not s.stopped and time.time() < end:  # Handy can call before watch() has read "recording stopped"
+        time.sleep(0.02)
+    if s.stopped:
+        s.done.wait(wait)
+    with s.lock:
+        if not s.done.is_set():
+            s.gave_up = True  # handy-gemini pastes from Handy's WAV now: a late stream paste would double the text
+            return {}
+        return s.result or {}
+
+
+def mic_name():
+    try:
+        s = json.loads((HG.HANDY / "settings_store.json").read_text())
+        s = s.get("settings", s)
+        return s.get("selected_microphone") or "default"
+    except Exception:
+        return "default"
+
+
+def watch():
+    global session, warm
+    f = LOG.open("r", errors="replace")
+    f.seek(0, 2)
+    pressed = re.compile(r"binding=(\w+), hotkey=[^,]+, state=Pressed")
+    while True:
+        line = f.readline()
+        if not line:
+            if LOG.stat().st_size < f.tell():  # rotated
+                f = LOG.open("r", errors="replace")
+            time.sleep(0.02)
+            continue
+        m = pressed.search(line)
+        if m and (session is None or session.stopped):  # Handy toggles: the next Pressed is the stop
+            try:
+                live = live_session()
+                session = Session(mic_name(), m.group(1), live)
+                threading.Thread(target=lambda: setattr(live, "app", HG.front_app()), daemon=True).start()
+                log(f"recording: capture started ({m.group(1)})")
+            except Exception as e:
+                session = None
+                log(f"capture failed to start: {type(e).__name__}: {e}")
+        elif session and not session.stopped and ("recording stopped" in line or "Initiating operation cancellation" in line):
+            session.stop()
+        if session and not session.stopped and time.time() - session.t0 > 900:
+            session.stop()
+        if warm and time.time() - warm[0] > WARM_SEC:  # nobody dictated: let the sockets go
+            w, warm = warm, None
+            threading.Thread(target=w[1].close, daemon=True).start()
+
+
+class H(BaseHTTPRequestHandler):
+    def do_POST(self):
+        req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+        try:
+            data = json.dumps(take(float(req.get("wait", 4)))).encode()
+        except Exception as e:
+            log(f"take failed: {type(e).__name__}: {e}")
+            data = b"{}"
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *a):
+        pass
+
+
+if __name__ == "__main__":
+    threading.Thread(target=watch, daemon=True).start()
+    log("started")
+    ThreadingHTTPServer(("127.0.0.1", 12398), H).serve_forever()
