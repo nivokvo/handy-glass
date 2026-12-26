@@ -58,6 +58,10 @@ glass/rollback.sh    # puts the original back
 
 I did not rebuild the app from this copy of the tree. The overlay was built from the original working tree. The Rust unit test was not run here.
 
+## HandyStream
+
+The glass overlay runs independently of [HandyStream](bench/STREAM.md), an optional macOS companion. HandyStream starts transcribing while the microphone is open. At the end of a recording, the paste script can claim the result once or fall back to the saved recording. The streaming path uses cloud providers. The offline tests use synthetic events.
+
 ## Benchmark
 
 `bench/` holds the scripts and reports from the speech-recognition and text-cleanup comparison that picked the models I use with Handy. The audio, reference texts and transcripts are private, so the scripts need your own recordings. Reports: [bench/REPORT.md](bench/REPORT.md) (overnight run, 2026-09-26) and [bench/REAL_BENCH.md](bench/REAL_BENCH.md) (39 real dictations, 40.6 min, 5407 words).
@@ -87,7 +91,7 @@ Text cleanup with a local LLM on 26 test cases:
 
 qwen3:4b changed meaning in some cases (npm became pip, 128 became 32). gemma3:12b was too slow and pushed the system into swap. The reports have the full tables.
 
-`bench/src/` has the dictation pipeline the benchmarks measure (`handy-gemini`, `handy-stream`, `handy-net`), and `bench/tests/` has its tests. To run them, copy the three scripts to `~/.local/bin` and the files from `bench/config.example/` to `~/.config/handy-bench/`, then run `python3 -m unittest discover -s tests` in `bench/`. I ran this in a scratch home directory: 50 tests, all passed. The cloud providers need API keys in the environment or in `~/.config/handy-bench/keys.env`. The default proxy address in the scripts is a local one and you will want your own.
+The [pipeline](bench/src/) and its [tests](bench/tests/) live together. See [the offline test recipe](bench/STREAM.md#run-the-tests) for a run that leaves your installed copy alone.
 
 ## What I did
 

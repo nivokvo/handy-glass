@@ -92,7 +92,7 @@ DEFAULTS = {
     "clean_chain": ["groq:qwen/qwen3.8-27b", "deepseek:deepseek-ai/DeepSeek-V4.1-Flash-1017",
                     "gemini:gemini-3.1-flash-lite", "gemini:gemini-3.5-flash-lite"],
     "clean_prompt": "clean.txt",
-    "clean_screen": True,
+    "clean_screen": False,  # Terminal context is opt-in.
     "clean_min_words": 6,
     "clean_chunk_words": 350,
     "clean_skip_words": 25,   # a short phrase without fillers goes nowhere near the model
@@ -111,10 +111,10 @@ DEFAULTS = {
     "stream_languages": ["ru", "multi"],  # Deepgram live sockets: the first gives the text, the rest go to the merge
     "stream_voxtral": "voxtral-mini-transcribe-realtime-2602",  # one more live opinion for the merge ("" = off)
     "stream_batch": "mistral:voxtral-mini-latest",
-    # Handy's GigaAM v4 on each finished phrase's audio while Gleb keeps talking (~0.25 s a phrase on Metal, x120
+    # Handy's GigaAM v4 on each finished phrase's audio while the speaker keeps talking (~0.25 s a phrase on Metal, x120
     # real time + 0.16 s start): the merge gets the best local Russian ear next to Deepgram ("" = off)
     "stream_local": "handy-computer/gigaam-v4-e2e-rnnt-gguf/gigaam-v4-e2e-rnnt-Q8_0.gguf",  # file ASR of each finished chunk during speech ("" = off)
-    "stream_chunk_words": 25,  # finished phrases this long are cleaned while Gleb keeps talking (8: more errors)
+    "stream_chunk_words": 25,  # finished phrases this long are cleaned while the speaker keeps talking (8: more errors)
     "stream_speculate": True,  # clean the phrase in progress too (~1 cleanup request a second while talking)
     "stream_speculate_batch": False,  # and the file ASR of its audio every ~2 s (no gain on quick, 06.12)
     "stream_final_sec": 1.5,  # how long finish() waits for Deepgram's last phrase before the old path takes over
@@ -594,7 +594,7 @@ class DeepgramLive:
                 raise ConnectionError("stream failure injected (HANDY_BENCH_FAIL_STREAM)")
             from websockets.sync.client import connect
             key = self.cfg["keys"]["DEEPGRAM_API_KEY"]
-            # the socket opens while Gleb talks (0.5-1.5 s through the proxy): audio waits in the queue meanwhile
+            # the socket opens while the speaker talks (0.5-1.5 s through the proxy): audio waits in the queue meanwhile
             with connect(self.URL.format(lang=self.lang) + keyterms(), additional_headers={"Authorization": f"Token {key}"},
                          proxy=PROXY, ssl=ssl_ctx(), open_timeout=10, close_timeout=1) as ws:
                 self.ws = ws
@@ -727,9 +727,9 @@ class VoxtralLive(DeepgramLive):
 
 
 class LiveSession:
-    """Deepgram live while Gleb is still talking: audio goes up as it is recorded, every finished phrase is cleaned
+    """Deepgram live while the speaker is still talking: audio goes up as it is recorded, every finished phrase is cleaned
     in the background, so after the stop only Deepgram's last phrase (0.2-0.5 s) and a short tail remain.
-    Two sockets, language=ru (main: whole Russian phrases) and language=multi (English terms Gleb mixes in, which
+    Two sockets, language=ru (main: whole Russian phrases) and language=multi (English terms the speaker mixes in, which
     ru writes as Cyrillic nonsense); the cleanup merges them like it merged the batch transcripts.
     GigaAM from Handy is not merged here: it arrives 0.7 s (p90 1.4 s) after the stop, the whole budget (diag 06.12).
     feed() during the recording, finish() -> text. Any failure of the main socket: with fallback=True the recorded
@@ -747,7 +747,7 @@ class LiveSession:
         self.main = self.streams[0]
         self.main.on_interim = self.on_interim
         self.cut, self.t_cut, self.chunks = 0, 0.0, []  # main.finals[:cut] went to the cleanup as (raw, future)
-        self.spec = None  # (text, future): the unfinished phrase as heard so far, cleaned on the chance Gleb stops now
+        self.spec = None  # (text, future): the unfinished phrase as heard so far, cleaned on the chance the speaker stops now
         self.vox = None   # (start, end, future): the batch ASR of the unfinished part's audio, for that cleanup
         self.raw, self.source, self.fallback = "", "", False
         self.pool = concurrent.futures.ThreadPoolExecutor(8)
@@ -764,7 +764,7 @@ class LiveSession:
             self.flush(0)
 
     def on_interim(self, m, t, pause=False):
-        """Clean the phrase in progress speculatively: if Gleb stops now, its cleanup is (nearly) done already and
+        """Clean the phrase in progress speculatively: if the speaker stops now, its cleanup is (nearly) done already and
         only the last few words are pasted raw. One such request at a time."""
         with self.lock:
             text = " ".join([f[0] for f in self.main.finals[self.cut:]] + [t]).strip()
@@ -817,7 +817,7 @@ class LiveSession:
             p.unlink(missing_ok=True)
 
     def batch(self, a, b):
-        """The chunk's audio through a file ASR (Voxtral) while Gleb keeps talking: the most accurate opinion."""
+        """The chunk's audio through a file ASR (Voxtral) while the speaker keeps talking: the most accurate opinion."""
         p = self.slice_wav(a, b)
         try:
             return polish(run_provider(self.cfg["stream_batch"], self.cfg, "", p))
@@ -951,7 +951,18 @@ def audio_seconds(wav):
         return w.getnframes() / w.getframerate()
 
 
-HANDY_BIN = os.environ.get("HANDY_BIN", "/Applications/Handy.app/Contents/MacOS/handy")
+def handy_binary():
+    """Prefer a dedicated headless bundle for file transcription."""
+    override = os.environ.get("HANDY_BIN")
+    if override:
+        return override
+    cli = HOME / "Applications/HandyCLI.app/Contents/MacOS/handy"
+    if cli.is_file() and os.access(cli, os.X_OK):
+        return str(cli)
+    return "/Applications/Handy.app/Contents/MacOS/handy"
+
+
+HANDY_BIN = handy_binary()
 
 
 def local_asr(wav, model, timeout=300):
@@ -1048,7 +1059,7 @@ def groq(model, prompt, text, timeout, key):
 
 FUSE = """
 
-This time the input is several machine transcripts of the SAME speech, labelled A, B, C… A is the main one, from the most accurate cloud model available. The LAST one is from a local Russian model (GigaAM v4): it often hears Russian words right where the others slipped, but writes some English terms in Cyrillic. Any in between come from other cloud models. The extra transcripts may start or end a little earlier or later than A. Where they differ, pick what Gleb most likely actually said (sense, sound, vocabulary, screen); a word two transcripts agree on usually wins. Keep A's boundaries. Then clean the result by all the rules above and output only the final text."""
+This time the input is several machine transcripts of the SAME speech, labelled A, B, C… A is the main one, from the most accurate cloud model available. The LAST one is from a local Russian model (GigaAM v4): it often hears Russian words right where the others slipped, but writes some English terms in Cyrillic. Any in between come from other cloud models. The extra transcripts may start or end a little earlier or later than A. Where they differ, pick what the speaker most likely actually said (sense, sound, vocabulary, screen); a word two transcripts agree on usually wins. Keep A's boundaries. Then clean the result by all the rules above and output only the final text."""
 
 
 def clean_one(cfg, spec, prompt, chunk, alt=None):
@@ -1130,7 +1141,7 @@ SECRET = re.compile(r"(sk-[\w-]{8,}|xi-[\w-]{8,}|gh[pousr]_\w{20,}|AIza[\w-]{20,
 
 
 def screen_text(app, limit=6000):
-    """What Gleb is looking at, as a spelling reference (Wispr Flow reads the focused window the same way).
+    """What the speaker is looking at, as a spelling reference (Wispr Flow reads the focused window the same way).
     nvkv terminal only: the newest lines of every pane in its active tab; key-like strings are masked."""
     if app != "tty7-app":
         return ""
@@ -1148,7 +1159,7 @@ def screen_text(app, limit=6000):
         return ""
 
 
-# Filler words in Gleb's dictation. Removed only where they are fillers: at a sentence start, or right before a
+# Filler words in the speaker's dictation. Removed only where they are fillers: at a sentence start, or right before a
 # comma. Mid-phrase they may be the meaning ("типа данных", "то есть это значит"), so those stay.
 FILLER_ALWAYS = re.compile(r"(?<![\w-])(?:как\s+бы|это\s+самое)(?![\w-])\s*,?\s*", re.IGNORECASE)
 FILLER_COMMA = re.compile(r"(^|[.!?…]\s+|[,;:]\s*)(?:ну|короче|типа|значит|в\s+общем|то\s+есть|вот)\s*,\s*",
@@ -1202,7 +1213,7 @@ def strip_corrections(text):
 
 
 def repair_terms(text):
-    """Gleb's vocabulary decides how a term is spelled: «main.java» -> «Main.java», «api» -> «API».
+    """The configured vocabulary decides how a term is spelled: «main.java» -> «Main.java», «api» -> «API».
     Only the spelling of a word already spoken changes, no new words appear."""
     canon = {}
     try:
@@ -1220,7 +1231,7 @@ def repair_terms(text):
 
 def clean_fast(text):
     """Wispr-Flow style cleanup without a model: punctuation, sentence boundaries, fillers, false starts.
-    It only deletes noise and fixes spacing and case, so every word Gleb said stays: no rewording, no
+    It only deletes noise and fixes spacing and case, so every word the speaker said stays: no rewording, no
     shortening, no guessing at misheard words. This is the pass that runs after the stop, where the model's
     0.5-3 s would blow the latency budget; the model cleans finished phrases during speech instead.
     A short recording without obvious noise comes back unchanged, which is what a <4 s dictation needs."""
@@ -1230,7 +1241,7 @@ def clean_fast(text):
     text = strip_repeats(text)
     text = strip_fillers(text)
     text = strip_corrections(text)
-    for pat, rep in load_replacements():  # Gleb's own dictionary: hotkeys and terms spelled the way he says them
+    for pat, rep in load_replacements():  # custom dictionary: hotkeys and terms spelled the way he says them
         text = pat.sub(rep, text)
     text = repair_terms(text)
     text = re.sub(r"\s+([,.!?:;])", r"\1", text)
@@ -1280,7 +1291,7 @@ def remember(text, cleaned):
 
 
 def clean(cfg, text, context, source, app="", alt=None, background=False):
-    """background: called while Gleb is still speaking (the stream node cleans finished phrases on a pause),
+    """background: called while the speaker is still speaking (the stream node cleans finished phrases on a pause),
     so the model may take its 0.5-3 s; the result is cached by the text hash and the same phrase at the stop
     comes back from the cache. After the stop nothing but clean_fast() runs: a model call there costs the
     user 0.5-3 s and the check budget for the whole stage is 0.5 s.
@@ -1299,8 +1310,8 @@ def clean(cfg, text, context, source, app="", alt=None, background=False):
     prompt = (CONF / cfg["clean_prompt"]).read_text().replace("${context}", context).replace("${app}", app or "неизвестно")
     prompt = prompt.replace("${vocab}", ", ".join(vocab()))
     screen = screen_text(app) if cfg["clean_screen"] else ""
-    if screen:  # Gleb agreed on 2026-12-06 to send the terminal screen to the cleanup model
-        prompt += ("\n\nText on Gleb's screen right now (spelling reference only: use it to fix terms, names, commands "
+    if screen:  # Only when the user has explicitly enabled terminal context.
+        prompt += ("\n\nText on the speaker's screen right now (spelling reference only: use it to fix terms, names, commands "
                    "and quoted messages he actually said; never copy anything from it he did not say):\n<<<\n"
                    + screen + "\n>>>")
     chunks = split_chunks(text, cfg["clean_chunk_words"])
@@ -1330,7 +1341,7 @@ def unheard_terms(out, sources):
 
 def guard_terms(chunk, alts, res):
     """A chunk whose cleanup brings in a term nobody heard goes out as clean_fast: a missed fix is better than
-    a word Gleb never said."""
+    a word the speaker never said."""
     bad = unheard_terms(res[0], [chunk] + list(alts or []))
     if bad and res[1] != "fast":
         log(f"cleanup added unheard {bad}: chunk goes out as clean_fast")
@@ -1339,7 +1350,7 @@ def guard_terms(chunk, alts, res):
 
 
 def tidy(text):
-    """Gleb hates stray Enters: at most one blank line, and none at all in a short message unless it is a list."""
+    """Avoid stray newlines. Allow at most one blank line, and none at all in a short message unless it is a list."""
     text = re.sub(r"[ \t]+\n", "\n", text)
     text = re.sub(r"\n{3,}", "\n\n", text).strip()
     if len(text.split()) < 120 and not re.search(r"^\s*(\d+[.)]|[-•])\s", text, re.M):

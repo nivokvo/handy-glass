@@ -5,6 +5,8 @@ import threading
 import time
 import types
 import unittest
+from unittest import mock
+import tempfile
 from pathlib import Path
 
 SRC = Path(__file__).resolve().parent.parent / "src"
@@ -216,6 +218,55 @@ class TestDaemon(unittest.TestCase):
     def setUpClass(cls):
         cls.hs = importlib.machinery.SourceFileLoader("hs_test", str(SRC / "handy-stream")).load_module()
 
+    def test_sibling_and_private_defaults(self):
+        self.assertEqual(Path(self.hs.HG.__file__).resolve(), SRC / "handy-gemini")
+        self.assertFalse(self.hs.HG.DEFAULTS["clean_screen"])
+
+    def test_cli_selection(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(hg, "HOME", Path(tmp)), mock.patch.dict("os.environ", {}, clear=True):
+            self.assertEqual(hg.handy_binary(), "/Applications/Handy.app/Contents/MacOS/handy")
+            cli = Path(tmp) / "Applications/HandyCLI.app/Contents/MacOS/handy"
+            cli.parent.mkdir(parents=True)
+            cli.touch()
+            cli.chmod(0o700)
+            self.assertEqual(hg.handy_binary(), str(cli))
+            with mock.patch.dict("os.environ", HANDY_BIN="custom"):
+                self.assertEqual(hg.handy_binary(), "custom")
+
+    def test_log_replacement_and_truncation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "handy.log"
+            log.write_text("stale event\n")
+            stream = self.hs.follow(log)
+            self.addCleanup(stream.close)
+            self.assertIsNone(next(stream))
+            log.rename(log.with_suffix(".old"))
+            self.assertIsNone(next(stream))
+            log.write_text("longer replacement event\n")
+            self.assertEqual(next(stream), "longer replacement event\n")
+            log.write_text("new\n")
+            self.assertEqual(next(stream), "new\n")
+
+    def test_missing_log_on_launch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "missing.log"
+            stream = self.hs.follow(log)
+            self.addCleanup(stream.close)
+            self.assertIsNone(next(stream))
+            log.write_text("first\n")
+            self.assertEqual(next(stream), "first\n")
+
+    def test_cancel_and_idle_timeout_revoke_paste(self):
+        hs = self.hs
+        for line, age in [("Initiating operation cancellation", 0), (None, 901)]:
+            s = types.SimpleNamespace(stopped=None, taken=False, gave_up=False, lock=threading.Lock(),
+                                      t0=time.time()-age, stop=mock.Mock())
+            with mock.patch.object(hs, "session", s), mock.patch.object(hs, "follow", return_value=[line]):
+                hs.watch()
+                s.stop.assert_called_once()
+                self.assertTrue(s.gave_up)
+                self.assertEqual(hs.take(0), {})
+
     def test_mic_problem(self):
         import array
         mp = self.hs.mic_problem
@@ -227,7 +278,7 @@ class TestDaemon(unittest.TestCase):
     def test_warm_session_reused_once_and_dropped_when_old_or_dead(self):
         hs, made = self.hs, []
         fresh = lambda fallback: made.append(1) or types.SimpleNamespace(main=types.SimpleNamespace(error=None), close=lambda: None)
-        saved = getattr(hs.HG, "live_session", None)  # HG is the installed handy-gemini, maybe older than src/
+        saved = getattr(hs.HG, "live_session", None)
         hs.HG.live_session = fresh
         try:
             hs.prewarm()

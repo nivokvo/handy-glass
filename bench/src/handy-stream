@@ -2,20 +2,22 @@
 """Transcribe a Handy dictation while it is still being spoken.
 
 This daemon watches Handy's log; when recording starts it opens the same microphone itself and streams it to
-handy-gemini's live_session() (Deepgram live, phrases cleaned in the background). On the stop the text is ready in
-under a second: it pastes it itself (Option+Space only, if allowed to), so nobody waits for Handy's own GigaAM pass.
-When Handy then calls handy-gemini, it asks this daemon (POST /take) for the result: pasted already, a text to
-paste, or nothing, and then the old path runs on Handy's WAV. Any failure here ends in that old path.
+handy-gemini's live_session() (Deepgram live, phrases cleaned in the background). When capture stops, it can paste the result
+for the transcription binding before Handy finishes its own GigaAM pass.
+When Handy then calls handy-gemini, it asks this daemon (POST /) for the result: pasted already, a text to
+paste, or nothing, and then the file path runs on Handy's WAV.
 
 launchd: ~/Library/LaunchAgents/local.handy-stream.plist (ProcessType Interactive: a background process loses
 ~75 % of the audio to throttling), started through HandyStream.app so macOS can ask for the microphone
 (a bare Python under launchd records silence). Port 12398, log ~/Library/Logs/handy-stream.log.
 """
-import array, importlib.machinery, json, re, subprocess, threading, time
+import array, importlib.machinery, importlib.util, json, os, re, subprocess, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-HG = importlib.machinery.SourceFileLoader("hg", str(Path.home() / ".local/bin/handy-gemini")).load_module()
+loader = importlib.machinery.SourceFileLoader("hg", str(Path(__file__).resolve().with_name("handy-gemini")))
+HG = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+loader.exec_module(HG)
 LOG = Path.home() / "Library/Logs/com.pais.handy/handy.log"
 OUT = Path.home() / "Library/Logs/handy-stream.log"
 RATE = 16000
@@ -86,7 +88,7 @@ class Session:
         self.reader.join(1)  # ffmpeg flushes what it had buffered, read() feeds it and ends on EOF
         text = None
         try:
-            if not self.bad:
+            if not self.bad and not self.gave_up:
                 text = self.live.finish()
             else:
                 threading.Thread(target=self.live.close, daemon=True).start()
@@ -124,7 +126,7 @@ def paste(text):
 
 
 def live_session():
-    """The warmed-up session if it is still alive, else a new one (it connects while Gleb talks, audio waits)."""
+    """The warmed-up session if it is still alive, else a new one (it connects while the speaker talks, audio waits)."""
     global warm
     w, warm = warm, None
     if w and time.time() - w[0] < WARM_SEC and w[1].main.error is None:
@@ -145,9 +147,12 @@ def prewarm():
 def take(wait):
     """The stream's result for handy-gemini: waits until the stopped session is finished."""
     s = session
-    if not s or s.taken or (s.stopped and time.time() - s.stopped > 30):
+    if not s:
         return {}
-    s.taken = True  # one answer per dictation: a later call must never get this text again
+    with s.lock:
+        if s.taken or (s.stopped and time.time() - s.stopped > 30):
+            return {}
+        s.taken = True  # concurrent requests cannot both claim a recording
     end = time.time() + 1
     while not s.stopped and time.time() < end:  # Handy can call before watch() has read "recording stopped"
         time.sleep(0.02)
@@ -169,18 +174,42 @@ def mic_name():
         return "default"
 
 
+def follow(path):
+    """Yield None while idle so recording and warm-socket timeouts still run."""
+    f = None
+    skip_existing = True
+    try:
+        while True:
+            try:
+                if f is None:
+                    f = path.open("r", errors="replace")
+                    if skip_existing:
+                        f.seek(0, 2)
+                    skip_existing = False
+                line = f.readline()
+                if line:
+                    yield line
+                    continue
+                stat = path.stat()
+                if not os.path.samestat(stat, os.fstat(f.fileno())) or stat.st_size < f.tell():
+                    f.close()
+                    f = None
+                    continue
+            except FileNotFoundError:
+                skip_existing = False
+            yield None
+    finally:
+        if f is not None:
+            f.close()
+
+
 def watch():
     global session, warm
-    f = LOG.open("r", errors="replace")
-    f.seek(0, 2)
     pressed = re.compile(r"binding=(\w+), hotkey=[^,]+, state=Pressed")
-    while True:
-        line = f.readline()
-        if not line:
-            if LOG.stat().st_size < f.tell():  # rotated
-                f = LOG.open("r", errors="replace")
+    for line in follow(LOG):
+        if line is None:
             time.sleep(0.02)
-            continue
+            line = ""
         m = pressed.search(line)
         if m and (session is None or session.stopped):  # Handy toggles: the next Pressed is the stop
             try:
@@ -191,10 +220,13 @@ def watch():
             except Exception as e:
                 session = None
                 log(f"capture failed to start: {type(e).__name__}: {e}")
-        elif session and not session.stopped and ("recording stopped" in line or "Initiating operation cancellation" in line):
-            session.stop()
-        if session and not session.stopped and time.time() - session.t0 > 900:
-            session.stop()
+        elif session and not session.stopped:
+            if "Initiating operation cancellation" in line or time.time() - session.t0 > 900:
+                with session.lock:
+                    session.gave_up = session.taken = True
+                session.stop()
+            elif "recording stopped" in line:
+                session.stop()
         if warm and time.time() - warm[0] > WARM_SEC:  # nobody dictated: let the sockets go
             w, warm = warm, None
             threading.Thread(target=w[1].close, daemon=True).start()
